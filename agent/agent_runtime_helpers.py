@@ -524,7 +524,8 @@ def _recover_auth_failure(agent, pool, **kwargs):
     return recover_auth_failure(agent, pool, **kwargs)
 
 
-def _recover_rate_limit(pool, *, has_retried_429, error_context, api_key_hint, credential_id, rotate_and_swap):
+def _recover_rate_limit(pool, *, has_retried_429, error_context, api_key_hint, credential_id,
+                        rotate_and_swap, rotate_first=False):
     # Already-exhausted credential: rotate immediately. Avoids the "cancel-between-429s" trap where
     # the local has_retried_429 resets per prompt and retries forever.
     current_entry = None
@@ -550,7 +551,7 @@ def _recover_rate_limit(pool, *, has_retried_429, error_context, api_key_hint, c
         usage_limit_reached = any(t in context_reason for t in _USAGE_LIMIT_REASON_TOKENS) or any(
             t in context_message for t in _USAGE_LIMIT_MESSAGE_TOKENS
         )
-    if not has_retried_429 and not usage_limit_reached:
+    if not has_retried_429 and not usage_limit_reached and not rotate_first:
         return False, True
     return (True, False) if rotate_and_swap(429, "rate limit") else (False, True)
 
@@ -592,6 +593,16 @@ def recover_with_credential_pool(
     if effective_reason is None:
         effective_reason = _STATUS_TO_FAILOVER_REASON.get(status_code)
 
+    base_url = getattr(agent, "base_url", None)
+    model = getattr(agent, "model", None)
+    direct_anthropic_429 = (
+        pool_provider == current_provider == "anthropic"
+        and effective_reason == FailoverReason.rate_limit
+        and status_code == 429
+        and isinstance(model, str) and bool(model)
+        and isinstance(base_url, str) and base_url_hostname(base_url) == "api.anthropic.com"
+    )
+
     def _rotate_and_swap(default_status: int, label: str) -> bool:
         """Rotate away from the failed credential; True when a new entry was swapped in."""
         rotate_status = status_code if status_code is not None else default_status
@@ -607,7 +618,14 @@ def recover_with_credential_pool(
         if effective_reason is not None:
             from agent.credential_pool_model_cooldowns import pool_failure_reason
             kwargs["failure_reason"] = pool_failure_reason(effective_reason, error_context, billing_unverified)
-        model = getattr(agent, "model", None)
+        if direct_anthropic_429:
+            from agent.account_usage import anthropic_quota_reset
+            from agent.credential_pool_errors import _normalize_error_context
+
+            kwargs["endpoint_url"] = base_url
+            if api_key_hint and (reset := anthropic_quota_reset(api_key_hint, model)) is not None:
+                reset_at = _normalize_error_context(error_context).get("reset_at") or 0
+                kwargs["error_context"] = {**(error_context or {}), "reset_at": max(reset_at, reset)}
         if isinstance(model, str) and model.strip():
             kwargs["model"] = model
         next_entry = pool.mark_exhausted_and_rotate(**kwargs)
@@ -663,9 +681,12 @@ def recover_with_credential_pool(
         # match the key that failed, not a different account.
         return (True, False) if _rotate_and_swap(402, "billing") else (False, has_retried_429)
     if effective_reason == FailoverReason.rate_limit:
+        rotate_first = direct_anthropic_429 and not has_retried_429 and pool.has_alternative(
+            model=model, endpoint_url=base_url, api_key_hint=api_key_hint, credential_id=credential_id,
+        )
         return _recover_rate_limit(
             pool, has_retried_429=has_retried_429, error_context=error_context,
-            api_key_hint=api_key_hint, credential_id=credential_id, rotate_and_swap=_rotate_and_swap,
+            api_key_hint=api_key_hint, credential_id=credential_id, rotate_and_swap=_rotate_and_swap, rotate_first=rotate_first,
         )
     if effective_reason == FailoverReason.model_entitlement:
         # The pool benches (credential, model) only and hands back the next entry that is not
