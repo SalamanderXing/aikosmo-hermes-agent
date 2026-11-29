@@ -498,6 +498,19 @@ def redeem_codex_reset_credit(
     return _codex_reset_outcome(body, available)
 
 
+_ANTHROPIC_ACCOUNT_WINDOWS = (("five_hour", "Current session"), ("seven_day", "Current week"))
+_ANTHROPIC_MODEL_WINDOWS = {
+    "opus": ("seven_day_opus", "Opus week"),
+    "sonnet": ("seven_day_sonnet", "Sonnet week"),
+}
+
+
+def _anthropic_usage_payload(token: str, *, timeout: float = 15.0) -> dict:
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json",
+               "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1.0"}
+    return _get_json("https://api.anthropic.com/api/oauth/usage", headers, timeout=timeout)
+
+
 def _fetch_anthropic_account_usage(
     base_url: Optional[str] = None, api_key: Optional[str] = None
 ) -> Optional[AccountUsageSnapshot]:
@@ -512,13 +525,11 @@ def _fetch_anthropic_account_usage(
     if not _is_oauth_token(token):
         return _snapshot("anthropic", "oauth_usage_api", [], [],
                          unavailable_reason="Anthropic account limits are only available for OAuth-backed Claude accounts.")
-    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json", "Content-Type": "application/json",
-               "anthropic-beta": "oauth-2025-04-20", "User-Agent": "claude-code/2.1.0"}
-    payload = _get_json("https://api.anthropic.com/api/oauth/usage", headers, timeout=15.0)
+    payload = _anthropic_usage_payload(token)
     windows = _usage_windows(
-        payload, (("five_hour", "Current session"), ("seven_day", "Current week"), ("seven_day_opus", "Opus week"),
-                  ("seven_day_sonnet", "Sonnet week")), "utilization", "resets_at", fraction=True,
-        model_scoped={"seven_day_opus", "seven_day_sonnet"},
+        payload, (*_ANTHROPIC_ACCOUNT_WINDOWS, *_ANTHROPIC_MODEL_WINDOWS.values()),
+        "utilization", "resets_at", fraction=True,
+        model_scoped={key for key, _ in _ANTHROPIC_MODEL_WINDOWS.values()},
     )
     details: list[str] = []
     extra = payload.get("extra_usage") or {}
@@ -526,6 +537,30 @@ def _fetch_anthropic_account_usage(
     if extra.get("is_enabled") and _is_num(used_credits) and _is_num(monthly_limit):
         details.append(f"Extra usage: {used_credits:.2f} / {monthly_limit:.2f} {extra.get('currency') or 'USD'}")
     return _snapshot("anthropic", "oauth_usage_api", windows, details)
+
+
+def anthropic_quota_reset(api_key: str, model: str) -> Optional[float]:
+    """Latest confirmed exhaustion deadline for this OAuth credential and model."""
+    if not _is_oauth_token(api_key):
+        return None
+    try:
+        payload = _anthropic_usage_payload(api_key, timeout=2.0)
+    except Exception:
+        logger.debug("Anthropic quota lookup failed during credential rotation")
+        return None
+    if not isinstance(payload, dict):
+        return None
+    model_words = model.lower().split("-")
+    windows = (*_ANTHROPIC_ACCOUNT_WINDOWS,
+               *(window for family, window in _ANTHROPIC_MODEL_WINDOWS.items() if family in model_words))
+    now = _utc_now()
+    # The Anthropic usage endpoint reports percentages, including 1.0 for 1%.
+    return max((
+        reset.timestamp() for key, _ in windows
+        if isinstance(window := payload.get(key), dict)
+        and _is_num(window.get("utilization")) and window["utilization"] >= 100
+        and (reset := _parse_dt(window.get("resets_at"))) is not None and reset > now
+    ), default=None)
 
 
 def _fetch_openrouter_account_usage(base_url: Optional[str], api_key: Optional[str]) -> Optional[AccountUsageSnapshot]:

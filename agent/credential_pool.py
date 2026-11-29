@@ -984,6 +984,19 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
             available, _pending = self._available_entries(model=model)
             return bool(available)
 
+    def has_alternative(self, *, model: str, endpoint_url: str,
+                        api_key_hint: Optional[str], credential_id: Optional[str]) -> bool:
+        """Check whether a different credential can serve the failing route."""
+        with self._lock:
+            failed = self._identify_failed_entry(credential_id, api_key_hint)
+            if failed is None:
+                return False
+            return any(
+                entry.id != failed.id and entry.runtime_api_key != failed.runtime_api_key
+                and credential_pool_entry_serves_endpoint(entry, endpoint_url)
+                for entry in self._available_entries(model=model)[0]
+            )
+
     def lift_reopened_cooldowns(self, *, model: Optional[str] = None) -> bool:
         """Clear cooldowns that have elapsed or (Codex) reopened early, then report availability.
 
@@ -2176,6 +2189,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         credential_id: Optional[str] = None,
         failure_reason: Optional[str] = None,
         model: Optional[str] = None,
+        endpoint_url: Optional[str] = None,
     ) -> Optional[PooledCredential]:
         with self._lock:
             identity_supplied = bool(credential_id or api_key_hint)
@@ -2196,7 +2210,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 self._cool_down_model(entry, model, error_context, failure_reason=failure_reason)
                 logger.info("credential pool: %s unavailable for model %s; other models stay available", _label, model)
                 self._current_id = None
-                next_entry, _pending = self._select_unlocked(refresh=False, model=model)
+                next_entry, _pending = self._select_unlocked(
+                    refresh=False, model=model, endpoint_url=endpoint_url)
                 return next_entry
             self._mark_exhausted(entry, status_code, error_context, failure_reason=failure_reason)
             # A 402/429/401 is a key-level failure, and the same key can back
