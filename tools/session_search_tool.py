@@ -617,7 +617,8 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
 def _read_session(persistence, session_id: str, head: int = 20, tail: int = 10, link_profile: str | None = None) -> str:
     """Read shape: whole session, or ``head`` + ``tail`` messages with a scroll pointer."""
     meta = _get_session_meta(persistence, session_id)
-    if not meta or _is_retained_archive(meta):
+    # The lineage root too: a delegate or continuation of a retained chat goes with it.
+    if not meta or _retained(persistence, session_id, _resolve_lineage(persistence, session_id)):
         return tool_error(f"session_id not found: {session_id}", success=False)
     rows, err = _loud(lambda: persistence.messages.read_transcript(session_id), "get_messages failed for %s: %s", "failed to load session",
                       session_id)
@@ -721,7 +722,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     if current_session_id and _anchor_in_live_context(persistence, anchor_state, owning or session_id, current_session_id):
         return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)
     session_meta = _get_session_meta(persistence, session_id)
-    if not session_meta or _retained(persistence, session_id, owning):
+    if not session_meta or _retained(persistence, session_id, owning, _resolve_lineage(persistence, owning or session_id)):
         return tool_error(f"session_id not found: {session_id}", success=False)
     view, err = _loud(lambda: persistence.messages.read_around(session_id, around_message_id, window=window),
                       "get_messages_around failed: %s", "failed to load messages")

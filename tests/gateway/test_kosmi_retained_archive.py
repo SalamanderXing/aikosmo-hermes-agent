@@ -191,3 +191,19 @@ async def test_erase_removes_a_rotated_compression_chain_whole(adapter, db):
         "SELECT COUNT(*) AS n FROM messages WHERE session_id IN (?, ?)", (DELETED, "kosmi_deleted_chat_cont"))
     assert leftover[0]["n"] == 0
     assert db.sessions.get(OTHER) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_retained_chats_delegate_is_not_readable_either(adapter, db):
+    _seed(db)
+    seed_session(db, "kosmi_deleted_delegate", "subagent", parent_session_id=DELETED,
+                 model_config={"_delegate_from": DELETED})
+    ids = seed_messages(db, "kosmi_deleted_delegate", {"role": "assistant", "content": f"delegate saw {NEEDLE}"})
+    assert _search(db, session_id="kosmi_deleted_delegate")["success"] is not False  # control
+
+    await _archive(adapter)
+
+    for kwargs in ({"session_id": "kosmi_deleted_delegate"},
+                   {"session_id": "kosmi_deleted_delegate", "around_message_id": ids[0]}):
+        result = _search(db, **kwargs)
+        assert result["success"] is False and NEEDLE not in json.dumps(result), kwargs
