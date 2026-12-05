@@ -264,3 +264,23 @@ async def test_an_unreadable_owner_fails_closed(adapter, db, monkeypatch):
     monkeypatch.setattr(type(db.sessions), "get", flaky_get)
     result = _search(db, session_id="kosmi_deleted_delegate")
     assert result["success"] is False and NEEDLE not in json.dumps(result)
+
+
+@pytest.mark.asyncio
+async def test_erase_removes_staged_documents(adapter, db):
+    from gateway.platforms.api_server import session_attachment_directory
+
+    _seed(db)
+    staged = session_attachment_directory(DELETED)
+    staged.mkdir(parents=True, exist_ok=True)
+    (staged / "abc-contract.pdf").write_bytes(b"%PDF private")
+    kept = session_attachment_directory(OTHER)
+    kept.mkdir(parents=True, exist_ok=True)
+    (kept / "x-other.txt").write_text("other user's file")
+
+    async with TestClient(TestServer(_app(adapter))) as cli:
+        resp = await cli.delete(f"/api/sessions/{DELETED}")
+        assert (await resp.json())["deleted"] is True
+
+    assert not staged.exists()
+    assert (kept / "x-other.txt").exists()

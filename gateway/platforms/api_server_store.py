@@ -64,6 +64,12 @@ def delete_session(store, session_id, sessions_dir) -> bool:
                                     media_root=str(native_inputs_root()))
     after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
                            sessions_dir=sessions_dir)
+    # Kosmi: an erase also removes the documents staged for each removed session (images go with the
+    # retired-media pass the caller runs).
+    import shutil
+    from gateway.platforms.api_server import session_attachment_directory
+    for removed_id in removed:
+        shutil.rmtree(session_attachment_directory(str(removed_id)), ignore_errors=True)
     return bool(removed)
 
 

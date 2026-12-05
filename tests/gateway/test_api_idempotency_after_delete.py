@@ -67,8 +67,9 @@ async def test_deleted_session_idempotency_key_does_not_run_again(api, owner):
         assert again['error']['code'] == 'admission_conflict'
         assert calls == ['same body']
 
+        # Kosmi: the replay never runs again, and the erased reply text is gone with the chat.
         status, same = await _post(client, 'session-a')
-        assert status == 200 and _content(same) == original, same
+        assert status == 200 and _content(same) in ('', None) and original, same
         assert owner.persistence.sessions.get('session-a') is None
 
         status, fresh = await _post(client, 'session-b', key='fresh-key', content='new body')

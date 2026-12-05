@@ -65,8 +65,10 @@ def test_used_history_retirement_is_atomic_and_exact(backend, store):
     assert replay['admission_id'] == row['admission_id'] and replay['status'] == 'terminal'
     assert replay['payload'] == {}, 'input history must not be archived in the identity tombstone'
     # Settlement stores this turn's suffix, flagged so no reader re-derives a boundary from it.
+    # Kosmi: a delete is an erase, so the retired result keeps no reply text.
     assert admission_result(store, row['admission_id']) == {
-        'result': {**result['result'], '_messages_are_turn_suffix': True}, 'usage': result['usage']}
+        'result': {**result['result'], 'final_response': '', '_messages_are_turn_suffix': True},
+        'usage': result['usage']}
     assert worker_result['count'] == 1
     for change in ({'payload': {'text': 'changed'}}, {'principal_id': 'foreign'}, {'request_id': 'fresh'}):
         with pytest.raises(AuthorityRefusal):
@@ -181,7 +183,7 @@ def test_deleting_a_session_drops_transcript_copies_from_its_terminal_results(st
                                     payload={'text': 'SECRET_HISTORY q2'})
     assert replay['admission_id'] == rows[2]['admission_id'] and replay['status'] == 'terminal'
     assert admission_result(store, replay['admission_id']) == {'result': {
-        'final_response': 'a2', 'messages': [], 'completed': True, 'api_calls': 1, 'input_tokens': 5,
+        'final_response': '', 'messages': [], 'completed': True, 'api_calls': 1, 'input_tokens': 5,
         '_messages_are_turn_suffix': True},
         'usage': {'input_tokens': 5, 'output_tokens': 2}}
 
@@ -316,7 +318,7 @@ def test_retirement_drops_the_turn_user_row_copy(store):
             operation='delete', payload={}, expected_revision=snap['runtime_revision'],
             expected_generation=snap['runtime_generation'])
     retired = admission_result(store, row['admission_id'])['result']
-    assert retired['final_response'] == 'reply' and '_turn_user_row' not in retired
+    assert retired['final_response'] == '' and '_turn_user_row' not in retired
 
 
 def test_tombstones_past_the_retry_horizon_are_reclaimed_by_the_prune_pass(store, monkeypatch):
@@ -358,4 +360,4 @@ def test_tombstones_past_the_retry_horizon_are_reclaimed_by_the_prune_pass(store
         admit_session_input(holder, epoch=epoch, **old)
     replay, _ = admit_session_input(holder, epoch=epoch, **young)
     assert replay['admission_id'] == young_id and replay['status'] == 'terminal'
-    assert admission_result(store, young_id)['result']['final_response'] == 'reply young'
+    assert admission_result(store, young_id)['result']['final_response'] == ''
