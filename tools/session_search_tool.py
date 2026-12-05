@@ -111,11 +111,15 @@ def _is_retained_archive(meta: Optional[SessionRecord]) -> bool:
 def _retained(persistence, session_id: Optional[str]) -> bool:
     """True when *session_id* or a session that owns its content is a retained archive: the walk follows
     compression continuations and delegates up their parents and stops at an independent branch or reset
-    child, which keeps its own visibility."""
+    child, which keeps its own visibility. An owner that cannot be read counts as retained (fail closed)."""
     seen: set[str] = set()
     while session_id and session_id not in seen:
         seen.add(session_id)
-        meta = _get_session_meta(persistence, session_id)
+        try:
+            meta = persistence.sessions.get(session_id)
+        except Exception:  # health: allow BLE001 -- an unreadable owner must not open recall
+            logging.debug("retained check could not read %s", session_id, exc_info=True)
+            return True
         if meta is None:
             return False
         if _is_retained_archive(meta):

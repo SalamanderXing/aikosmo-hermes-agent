@@ -245,3 +245,22 @@ async def test_a_delegate_of_an_archived_branch_is_refused_everywhere(adapter, d
     runner._resume_target_allowed = lambda *_a, **_k: _true()
     await runner._handle_resume_command(event)
     runner.session_store.switch_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_owner_fails_closed(adapter, db, monkeypatch):
+    _seed(db)
+    seed_session(db, "kosmi_deleted_delegate", "subagent", parent_session_id=DELETED,
+                 model_config={"_delegate_from": DELETED})
+    seed_messages(db, "kosmi_deleted_delegate", {"role": "assistant", "content": f"delegate saw {NEEDLE}"})
+    await _archive(adapter)
+    real_get = type(db.sessions).get
+
+    def flaky_get(self, session_id, *args, **kwargs):
+        if session_id == DELETED:
+            raise RuntimeError("database is locked")
+        return real_get(self, session_id, *args, **kwargs)
+
+    monkeypatch.setattr(type(db.sessions), "get", flaky_get)
+    result = _search(db, session_id="kosmi_deleted_delegate")
+    assert result["success"] is False and NEEDLE not in json.dumps(result)

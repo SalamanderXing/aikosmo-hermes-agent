@@ -1235,6 +1235,10 @@ class GatewaySessionCommandsMixin:
         authority, local_owner, head = await conversation_head(self, target_id)
         if local_owner is not None:
             target_id = head
+            # Kosmi: the head a local conversation moved to may itself be a retained (archived) chat.
+            from tools.session_search_tool import _retained
+            if await asyncio.to_thread(_retained, self.persistence, target_id):
+                return t("gateway.resume.not_found", name=name)
         denied = await self._resume_access_denied_reply(source, target_id, name, allow_all, allow_cross_room)
         if denied is not None:
             return denied
