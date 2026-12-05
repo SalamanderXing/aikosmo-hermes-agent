@@ -1178,6 +1178,14 @@ class GatewaySessionCommandsMixin:
             target_id = await store.aio.lineage.resolve_resume_target(target_id)
         except Exception as e:
             logger.debug("Failed to resolve resume continuation for %s: %s", target_id, e)
+        # Kosmi: a deliberately archived chat (or one of its continuations/delegates) is retained, not resumable.
+        from tools.session_search_tool import _retained
+        try:
+            if await asyncio.to_thread(_retained, store, target_id):
+                return t("gateway.resume.not_found", name=name)
+        except Exception:
+            logger.debug("Failed to read resume target %s", target_id, exc_info=True)
+            return t("gateway.resume.not_found", name=name)
         return target_id, name
 
     async def _resume_access_denied_reply(self, source, target_id: str, name: str, allow_all: bool,
@@ -1227,6 +1235,10 @@ class GatewaySessionCommandsMixin:
         authority, local_owner, head = await conversation_head(self, target_id)
         if local_owner is not None:
             target_id = head
+            # Kosmi: the head a local conversation moved to may itself be a retained (archived) chat.
+            from tools.session_search_tool import _retained
+            if await asyncio.to_thread(_retained, self.persistence, target_id):
+                return t("gateway.resume.not_found", name=name)
         denied = await self._resume_access_denied_reply(source, target_id, name, allow_all, allow_cross_room)
         if denied is not None:
             return denied
