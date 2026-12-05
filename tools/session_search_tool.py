@@ -98,6 +98,21 @@ def _get_session_meta(persistence, session_id: str) -> Optional[SessionRecord]:
                   "get_session failed for %s: %s", session_id, with_exc=True)
 
 
+def _is_retained_archive(meta: Optional[SessionRecord]) -> bool:
+    """A deliberately archived session (``archived`` without the idle sweep's ``auto_archived``).
+
+    Kosmi (AI Kosmo fork): a Cloud chat its owner deleted is archived this way so the transcript is
+    kept, and must then be unreachable from every other conversation. Recall treats it as absent:
+    discovery, title match, read and scroll. Idle auto-archives stay searchable as upstream.
+    """
+    return meta is not None and bool(meta.archived) and not bool(meta.auto_archived)
+
+
+def _retained(persistence, *session_ids: Optional[str]) -> bool:
+    """True when any of *session_ids* (a hit's own session, its lineage root) is a retained archive."""
+    return any(sid and _is_retained_archive(_get_session_meta(persistence, sid)) for sid in session_ids)
+
+
 def _session_meta_block(meta: SessionRecord) -> dict[str, Any]:
     return {"when": _format_timestamp(meta.started_at), "source": meta.source,
             "model": meta.model, "title": redact_derived_text(meta.title)}
@@ -338,6 +353,8 @@ def _title_match_result(persistence, query: str, current_lineage_root: Optional[
                           "get_session failed for title match %s", session_id)
     if session_meta is not None and session_meta.source in _HIDDEN_SESSION_SOURCES:
         return None
+    if _retained(persistence, session_id, lineage_root):
+        return None
     messages = _quiet(lambda: persistence.messages.read_transcript(session_id), (),
                       "get_messages failed for title match %s", session_id)
     anchor_id = messages[0].id if messages else None
@@ -487,6 +504,7 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
     # FTS row and deduped per session so the payload can disclose the hiding instead of
     # returning 0 results with no signal.
     hidden_rows, hidden_sessions = 0, {}
+    retained_cache: dict[str, bool] = {}
     # Dedupe by lineage (lineage_root -> first surviving FTS row) up to `limit`. The raw
     # owning session_id stays on the row — only it pairs validly with the FTS match id.
     # Current-lineage hits are skipped UNLESS the transcript left live context
@@ -497,6 +515,10 @@ def _discover(persistence, query: str, role_filter: Optional[list[str]], limit: 
             break
         raw_sid, resolved_sid = r.session_id, _resolve_lineage(persistence, r.session_id)
         if raw_sid in excluded_roots or resolved_sid in excluded_roots:
+            continue
+        if raw_sid not in retained_cache:
+            retained_cache[raw_sid] = _retained(persistence, raw_sid, resolved_sid)
+        if retained_cache[raw_sid]:
             continue
         # Skip the current session lineage — UNLESS the hit's transcript has left live context. Three
         # sub-cases: Legacy compression rotation: the FTS hit lives in a session that itself ended with
@@ -595,7 +617,7 @@ def _resolve_profile_db(profile: str, handles: ExitStack):
 def _read_session(persistence, session_id: str, head: int = 20, tail: int = 10, link_profile: str | None = None) -> str:
     """Read shape: whole session, or ``head`` + ``tail`` messages with a scroll pointer."""
     meta = _get_session_meta(persistence, session_id)
-    if not meta:
+    if not meta or _is_retained_archive(meta):
         return tool_error(f"session_id not found: {session_id}", success=False)
     rows, err = _loud(lambda: persistence.messages.read_transcript(session_id), "get_messages failed for %s: %s", "failed to load session",
                       session_id)
@@ -699,7 +721,7 @@ def _scroll(persistence, session_id: str, around_message_id: int, window: int = 
     if current_session_id and _anchor_in_live_context(persistence, anchor_state, owning or session_id, current_session_id):
         return tool_error("scroll rejected: anchor lives in the current session lineage (already in your active context)", success=False)
     session_meta = _get_session_meta(persistence, session_id)
-    if not session_meta:
+    if not session_meta or _retained(persistence, session_id, owning):
         return tool_error(f"session_id not found: {session_id}", success=False)
     view, err = _loud(lambda: persistence.messages.read_around(session_id, around_message_id, window=window),
                       "get_messages_around failed: %s", "failed to load messages")
