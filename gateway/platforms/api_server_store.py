@@ -59,7 +59,9 @@ def delete_session(store, session_id, sessions_dir) -> bool:
     True when a row was removed."""
     from gateway.session_ingress_media import native_inputs_root
     from session_retention import after_sessions_removed
-    removed = store.sessions.delete(session_id, refuse_guarded=True, media_root=str(native_inputs_root()))
+    # Kosmi: this is the backend's erase (GDPR); a rotated compression chain goes whole, as the dashboard's delete.
+    removed = store.sessions.delete(session_id, refuse_guarded=True, include_compression_chain=True,
+                                    media_root=str(native_inputs_root()))
     after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
                            sessions_dir=sessions_dir)
     return bool(removed)

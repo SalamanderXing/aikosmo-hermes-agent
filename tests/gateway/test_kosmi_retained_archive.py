@@ -50,6 +50,7 @@ def _app(adapter):
     app.router.add_patch("/api/sessions/{session_id}", adapter._handle_patch_session)
     app.router.add_get("/api/sessions", adapter._handle_list_sessions)
     app.router.add_get("/api/sessions/{session_id}/messages", adapter._handle_session_messages)
+    app.router.add_delete("/api/sessions/{session_id}", adapter._handle_delete_session)
     return app
 
 
@@ -167,3 +168,26 @@ async def test_resume_refuses_an_archived_chat(adapter, db):
 
 async def _true():
     return True
+
+
+@pytest.mark.asyncio
+async def test_erase_removes_a_rotated_compression_chain_whole(adapter, db):
+    """The admin erase (DELETE) must not leave a continuation holding the conversation behind."""
+    _seed(db)
+    seed_session(db, "kosmi_deleted_chat_cont", "api_server", parent_session_id=DELETED)
+    seed_messages(db, "kosmi_deleted_chat_cont", {"role": "user", "content": f"continued {NEEDLE}"})
+    raw_holder(db)._execute_write(lambda conn: conn.execute(
+        "UPDATE sessions SET ended_at = started_at, end_reason = 'compression' WHERE id = ?", (DELETED,)))
+    await _archive(adapter)
+
+    async with TestClient(TestServer(_app(adapter))) as cli:
+        resp = await cli.delete(f"/api/sessions/{DELETED}")
+        assert resp.status == 200, await resp.text()
+        assert (await resp.json())["deleted"] is True
+
+    assert db.sessions.get(DELETED) is None
+    assert db.sessions.get("kosmi_deleted_chat_cont") is None
+    leftover = raw_holder(db)._read_all(
+        "SELECT COUNT(*) AS n FROM messages WHERE session_id IN (?, ?)", (DELETED, "kosmi_deleted_chat_cont"))
+    assert leftover[0]["n"] == 0
+    assert db.sessions.get(OTHER) is not None
