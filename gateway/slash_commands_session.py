@@ -1172,20 +1172,20 @@ class GatewaySessionCommandsMixin:
             target_id = session.session_id if session else await store.aio.sessions.resolve_by_title(name)
         if not target_id:
             return t("gateway.resume.not_found", name=name)
-        # Kosmi: a deliberately archived chat is retained, not resumable (tools.session_search_tool).
-        from tools.session_search_tool import _is_retained_archive
-        try:
-            if _is_retained_archive(await store.aio.sessions.get(target_id)):
-                return t("gateway.resume.not_found", name=name)
-        except Exception:
-            logger.debug("Failed to read resume target %s", target_id, exc_info=True)
-            return t("gateway.resume.not_found", name=name)
         # Follow compression continuations to the live transcript (matches CLI /resume).
         try:
             # Follow that chain so gateway /resume matches CLI behavior (#15000).
             target_id = await store.aio.lineage.resolve_resume_target(target_id)
         except Exception as e:
             logger.debug("Failed to resolve resume continuation for %s: %s", target_id, e)
+        # Kosmi: a deliberately archived chat (or one of its continuations/delegates) is retained, not resumable.
+        from tools.session_search_tool import _retained
+        try:
+            if await asyncio.to_thread(_retained, store, target_id):
+                return t("gateway.resume.not_found", name=name)
+        except Exception:
+            logger.debug("Failed to read resume target %s", target_id, exc_info=True)
+            return t("gateway.resume.not_found", name=name)
         return target_id, name
 
     async def _resume_access_denied_reply(self, source, target_id: str, name: str, allow_all: bool,

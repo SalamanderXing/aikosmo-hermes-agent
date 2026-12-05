@@ -207,3 +207,41 @@ async def test_a_retained_chats_delegate_is_not_readable_either(adapter, db):
                    {"session_id": "kosmi_deleted_delegate", "around_message_id": ids[0]}):
         result = _search(db, **kwargs)
         assert result["success"] is False and NEEDLE not in json.dumps(result), kwargs
+
+
+@pytest.mark.asyncio
+async def test_a_branch_of_a_retained_chat_keeps_its_own_visibility(adapter, db):
+    _seed(db)
+    seed_session(db, "kosmi_branch", "api_server", parent_session_id=DELETED,
+                 model_config={"_branched_from": DELETED})
+    ids = seed_messages(db, "kosmi_branch", {"role": "user", "content": "branchonly okapi"})
+
+    await _archive(adapter)
+
+    assert "kosmi_branch" in {r["session_id"] for r in _search(db, query="okapi")["results"]}
+    assert _search(db, session_id="kosmi_branch")["success"] is not False
+    assert _search(db, session_id="kosmi_branch", around_message_id=ids[0])["success"] is not False
+
+
+@pytest.mark.asyncio
+async def test_a_delegate_of_an_archived_branch_is_refused_everywhere(adapter, db):
+    from tests.gateway.test_resume_command import _make_event, _make_runner
+
+    _seed(db)
+    seed_session(db, "kosmi_fork", "api_server", parent_session_id=DELETED,
+                 model_config={"_branched_from": DELETED})
+    seed_session(db, "kosmi_fork_delegate", "subagent", parent_session_id="kosmi_fork",
+                 model_config={"_delegate_from": "kosmi_fork"})
+    ids = seed_messages(db, "kosmi_fork_delegate", {"role": "assistant", "content": f"fork {NEEDLE}"})
+
+    await _archive(adapter, "kosmi_fork")  # the original (DELETED) stays live
+
+    for kwargs in ({"session_id": "kosmi_fork_delegate"},
+                   {"session_id": "kosmi_fork_delegate", "around_message_id": ids[0]}):
+        result = _search(db, **kwargs)
+        assert result["success"] is False and f"fork {NEEDLE}" not in json.dumps(result), kwargs
+    event = _make_event(text="/resume kosmi_fork_delegate --all")
+    runner = _make_runner(session_db=db, current_session_id=OTHER, event=event)
+    runner._resume_target_allowed = lambda *_a, **_k: _true()
+    await runner._handle_resume_command(event)
+    runner.session_store.switch_session.assert_not_called()
