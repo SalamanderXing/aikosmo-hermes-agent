@@ -19,6 +19,7 @@ if _boot and _activated.exists():
 _deadline = 0.
 _stopping = False
 _active = 0
+reply_only = contextvars.ContextVar('kosmi_reply_only', default=False)
 _entered = contextvars.ContextVar("kosmi_admitted", default=False)
 
 
@@ -35,18 +36,20 @@ def held():
 
 
 @contextlib.contextmanager
-def admission(*, continuation=False):
+def admission(*, continuation=False, reply=False):
     """Cover the handoff to the normal job registry, including off-loop cron dispatch."""
     global _active
     with _lock:
-        allowed = not held() or (continuation and _entered.get() and not _stopping)
+        allowed = not _stopping and (not held() or reply or (continuation and _entered.get()))
         if allowed:
             _active += 1
-    token = _entered.set(allowed)
+    answering = reply_only.set(reply)
+    token = _entered.set(allowed and not reply)
     try:
         yield allowed
     finally:
         _entered.reset(token)
+        reply_only.reset(answering)
         if allowed:
             with _lock:
                 _active -= 1

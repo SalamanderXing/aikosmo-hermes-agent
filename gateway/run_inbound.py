@@ -1378,6 +1378,13 @@ class GatewayInboundMixin(
         if _reply is not None:
             return _reply
 
+        from gateway.kosmi_rollout import reply_only
+        if reply_only.get():
+            if not is_internal and self._is_session_running(_quick_key) and (
+                    await self._route_plaintext_approval_while_busy(event, _quick_key)):
+                return None
+            return t('gateway.busy.draining_maintenance')
+
         _owned, _authority_reply = await self._hm_authority_admission(event, source, _quick_key, is_internal)
         if _owned:
             return _authority_reply

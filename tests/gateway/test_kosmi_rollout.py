@@ -195,3 +195,22 @@ async def test_abandoned_stop_handshake_releases_gateway_without_signalling(runn
         server.cancel()
         with pytest.raises(asyncio.CancelledError):
             await server
+
+
+@pytest.mark.asyncio
+async def test_live_clarification_during_hold_does_not_buffer_a_new_turn(monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from tests.gateway.test_busy_burst_serial_reader import _busy_owner, _signal
+    from tools import clarify_gateway
+    adapter, source = _signal(monkeypatch)
+    owner = await _busy_owner(monkeypatch, adapter, source)
+    monkeypatch.setattr(drain, '_owner', 'hold')
+    owner.runner._external_drain_active = True
+    entry = clarify_gateway.register('pending', owner.key, 'Pick one', ['first', 'second'])
+    try:
+        await adapter.handle_message(MessageEvent(text='2', source=source, message_id='answer'))
+        await adapter.handle_message(MessageEvent(text='new', source=source, message_id='late'))
+        assert entry.response == 'second'
+    finally:
+        clarify_gateway.clear_session(owner.key)
+        assert await owner.settle(1) == []

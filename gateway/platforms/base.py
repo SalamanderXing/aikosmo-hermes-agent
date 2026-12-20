@@ -3906,9 +3906,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         from gateway.kosmi_rollout import admission
         with admission() as allowed:
             if not allowed and self._shared_runtime_owns_input(event):
-                from agent.i18n import t
-                from gateway.session_ingress import deliver_response
-                await deliver_response(self, event, session_key, t('gateway.busy.draining_maintenance'))
+                # Authorize replies through the normal handler, without
+                # entering the burst buffer or admitting a new turn.
+                with admission(reply=True) as answering:
+                    if answering:
+                        await self._dispatch_inline_reply(event)
                 return
             await self._route_native_input(event, session_key)
 
