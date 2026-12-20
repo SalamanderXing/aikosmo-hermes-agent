@@ -18,6 +18,7 @@ from functools import partial
 import logging
 import time
 
+from gateway.kosmi_rollout import continuation
 from gateway.platforms.event import MessageEvent, MessageType
 from hermes_cli.observability.shared_metrics_busy import note_busy_merged, settle_busy_arrival, stamp_busy_arrival
 
@@ -144,6 +145,7 @@ def _flush(adapter, session_key, burst):
     return burst.commit
 
 
+@continuation
 async def _commit(adapter, session_key, burst, previous):
     from gateway.session_ingress import dispatch_shared_busy
     if previous is not None:

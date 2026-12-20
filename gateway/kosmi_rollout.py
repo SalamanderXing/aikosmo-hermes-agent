@@ -4,7 +4,6 @@ import contextlib
 import contextvars
 import functools
 import os
-import signal
 import threading
 import time
 from pathlib import Path
@@ -12,14 +11,27 @@ from pathlib import Path
 SOCKET = Path('/run/kosmi-drain.sock')
 _lock = threading.Lock()
 _owner = None
+_boot = os.getenv('KOSMI_ROLLOUT_OWNER')
+_boot_until = float(os.getenv('KOSMI_ROLLOUT_UNTIL', '0'))
+_activated = Path('/run/kosmi-activated')
+if _boot and _activated.exists():
+    _boot = None
 _deadline = 0.
 _stopping = False
 _active = 0
 _entered = contextvars.ContextVar("kosmi_admitted", default=False)
 
 
-def held():
+def draining():
     return _owner is not None
+
+
+def staged():
+    return bool(_boot and time.time() < _boot_until)
+
+
+def held():
+    return draining() or staged()
 
 
 @contextlib.contextmanager
@@ -38,6 +50,21 @@ def admission(*, continuation=False):
         if allowed:
             with _lock:
                 _active -= 1
+
+
+def continuation(fn):
+    """Delivery work already accepted by a process watcher or native burst."""
+    @functools.wraps(fn)
+    async def wrapped(*args, **kwargs):
+        token = _entered.set(True)
+        try:
+            with admission(continuation=True) as allowed:
+                if allowed:
+                    return await fn(*args, **kwargs)
+                return False
+        finally:
+            _entered.reset(token)
+    return wrapped
 
 
 def producer(fn):
@@ -78,18 +105,24 @@ def busy(runner):
     from gateway.session_authorities import all_authorities
     from gateway.session_runtime_workers import physical_workers
     from hermes_cli.backend_retirement import retirement
+    from gateway.restart_when_idle import background_units
+    from tools.process_registry import process_registry
     from tools.async_delegation import active_count
     # A tick reserves retirement.work before checking can_dispatch; read it
     # before the ledger to cover the last tick handing a job to the pool.
     if (_active or retirement.active_count() or get_running_job_details()
-            or runner._active_work_count() or api_worker_live_count() or active_count()):
+            or runner._active_work_count() or api_worker_live_count() or active_count()
+            or process_registry.has_any_active() or process_registry.pending_watchers
+            or background_units(runner) or getattr(runner, '_completion_notification_batches', None)):
         return True
     for authority in all_authorities(runner):
         if authority.pending_deliveries or list(physical_workers(authority)) or any(
                 live.task and not live.task.done() for live in authority.sessions.values()):
             return True
     for adapter in runner.adapters.values():
-        if getattr(adapter, '_active_sessions', {}) or getattr(adapter, '_pending_messages', {}):
+        if any(getattr(adapter, name, None) for name in (
+                '_active_sessions', '_pending_messages', '_shared_bursts',
+                '_shared_burst_commits', '_uncommitted_inputs')):
             return True
     api = runner.adapters[Platform.API_SERVER]
     webhook = runner.adapters[Platform.WEBHOOK]
@@ -118,19 +151,28 @@ def release(runner):
 
 
 def expire(runner):
-    if held() and not _stopping and time.monotonic() >= _deadline:
+    if draining() and not _stopping and time.monotonic() >= _deadline:
         release(runner)
 
 
 def command(runner, action, owner):
-    global _owner, _deadline, _stopping
+    global _owner, _deadline, _stopping, _boot
     from gateway.drain_control import drain_requested
     expire(runner)
     if _stopping or runner._draining or not runner._running:
         return 'refused' if action == 'commit' else 'stopping'
-    if action == 'health':
-        return 'unavailable' if held() or runner._external_drain_active or drain_requested() else 'ready'
-    if action == 'begin' and not held():
+    if action in ('health', 'activate'):
+        if draining() or runner._external_drain_active or drain_requested():
+            return 'unavailable'
+        if staged():
+            if owner != _boot:
+                return 'conflict'
+            if action == 'health':
+                return 'staged'
+            _activated.touch(mode=0o600)
+            _boot = None
+        return 'ready'
+    if action == 'begin' and not draining():
         if runner._external_drain_active or drain_requested():
             return 'conflict'
         with _lock:
@@ -155,22 +197,32 @@ def command(runner, action, owner):
         with _lock:
             if _active or time.monotonic() >= _deadline:
                 return 'refused'
-            os.kill(int(os.environ['KOSMI_SUPERVISOR_PID']), signal.SIGTERM)
+            pid = int(os.environ['KOSMI_SUPERVISOR_PID'])
             _stopping = True
-        return 'stopping'
+        return f'armed {pid}'
     return 'refused'
 
 
 async def serve(runner):
     async def client(reader, writer):
+        global _stopping
+        armed = False
         try:
             line = await asyncio.wait_for(reader.readline(), timeout=3)
             action, owner = line.decode('ascii').split()
             result = command(runner, action, owner)
+            armed = result.startswith('armed ')
             writer.write((result + '\n').encode())
             await writer.drain()
+            if armed:
+                # The SQLite writer owns this connection through namespace
+                # exit. A timed-out client cannot leave a delayed stop behind.
+                await reader.read()
         finally:
             writer.close()
+            if armed and not runner._draining:
+                _stopping = False
+                release(runner)
 
     SOCKET.unlink(missing_ok=True)
     async with await asyncio.start_unix_server(client, path=SOCKET, start_serving=False) as server:

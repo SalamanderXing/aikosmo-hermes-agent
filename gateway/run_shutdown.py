@@ -756,8 +756,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             try:
                 # Off-thread: a synchronous marker read at 1s cadence can stall 30s+ under host I/O
                 # pressure and take every platform heartbeat down.
-                from gateway.kosmi_rollout import held
-                if await asyncio.to_thread(drain_requested) or held():
+                from gateway.kosmi_rollout import draining
+                if await asyncio.to_thread(drain_requested) or draining():
                     self._enter_external_drain()
                     # API and cron work live outside messaging's _running_agents map; refresh the
                     # aggregate while an external caller polls this reversible drain state.

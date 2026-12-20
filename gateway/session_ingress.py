@@ -570,6 +570,9 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
     accepted = asyncio.get_running_loop().create_future()
     committed = asyncio.get_running_loop().create_future()
 
+    from gateway.kosmi_rollout import continuation
+
+    @continuation
     async def observe():
         # Like the first message's lifecycle, this sender adopts the turn's crash marker and
         # releases it only once the reply is ledgered (the marker moves onto ``event``).

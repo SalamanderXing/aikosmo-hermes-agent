@@ -3903,6 +3903,16 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
             return
+        from gateway.kosmi_rollout import admission
+        with admission() as allowed:
+            if not allowed and self._shared_runtime_owns_input(event):
+                from agent.i18n import t
+                from gateway.session_ingress import deliver_response
+                await deliver_response(self, event, session_key, t('gateway.busy.draining_maintenance'))
+                return
+            await self._route_native_input(event, session_key)
+
+    async def _route_native_input(self, event, session_key):
         from gateway.session_ingress_burst import burst_gate
         behind_burst = await burst_gate(self, event, session_key)  # a serial reader's command waits too
         # On-entry self-heal: clear a guard whose owner task already exited.
