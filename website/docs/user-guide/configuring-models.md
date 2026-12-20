@@ -462,5 +462,6 @@ for workers. A card overrides each field independently. Set the customer route u
 `platforms.api_server.extra.customer_model` for newly accepted Cloud customer runs
 without an explicit route. Replaying a request keeps the original run.
 Webhook model selection checks `platforms.webhook.channel_overrides` for
-`webhook:<route-name>` after delivery-specific keys. The adapter supplies the
+`webhook:<route-name>` after delivery-specific keys, then `webhook:*` for any
+other route (including dynamic subscriptions). The adapter supplies the
 route name. Delivery destinations and approval settings stay unchanged.
