@@ -458,7 +458,7 @@ The session token is injected into the dashboard HTML at startup and rotates on 
 ## AI Kosmo gateway defaults
 
 The serving profile can set a model and provider pair under `kanban.worker_model`
-for workers without an explicit task model, and under
+for workers. A card overrides each field independently. Set the customer route under
 `platforms.api_server.extra.customer_model` for newly accepted Cloud customer runs
 without an explicit route. Replaying a request keeps the original run.
 Webhook model selection checks `platforms.webhook.channel_overrides` for

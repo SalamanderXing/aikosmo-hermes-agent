@@ -55,6 +55,23 @@ def test_cloud_runs_identity_customer_runtime_text_and_restart(tmp_path):
     assert repo.exists()
 
 
+def test_customer_default_is_scoped_to_the_serving_profile(tmp_path):
+    from types import SimpleNamespace
+    from gateway.platforms.api_server_runs import _customer_model
+    from gateway.run import _profile_runtime_scope
+
+    primary = {"model": "listener-model", "provider": "listener-provider"}
+    adapter = SimpleNamespace(config=SimpleNamespace(extra={"customer_model": primary}))
+    assert _customer_model(adapter, None) == _customer_model(adapter, "default") == primary
+    for name, route in (("named", {"model": "named-model"}), ("unconfigured", None)):
+        home = tmp_path / name
+        home.mkdir()
+        extra = {"customer_model": route} if route else {}
+        (home / "config.yaml").write_text(json.dumps({"platforms": {"api_server": {"extra": extra}}}))
+        with _profile_runtime_scope(home, hydrate_secrets=False):
+            assert _customer_model(adapter, name) == route
+
+
 def test_text_snapshot_scrubs_thinking_and_caps_its_buffer():
     from gateway.platforms.api_server_text import MAX_TEXT_CHARS, RunText
     state = RunText()

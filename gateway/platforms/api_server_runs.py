@@ -838,7 +838,8 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
     # Apply the customer default after replay lookup, without changing the caller's fingerprint.
     if cloud and cloud[0] == "customer" and not route and not (
             agent_overrides.get("requested_model") or agent_overrides.get("requested_provider")):
-        defaults = _api_server._request_agent_overrides(self.config.extra.get("customer_model"))
+        selection = await asyncio.to_thread(_customer_model, self, _api_server._api_request_profile.get())
+        defaults = _api_server._request_agent_overrides(selection)
         agent_overrides = {**defaults, **agent_overrides}
     # Enforce concurrency only for a genuinely new run.
     limited = self._concurrency_limited_response()
@@ -950,6 +951,15 @@ def _run_pending(self, run_id: str) -> bool:
     except AuthorityRefusal:
         return True  # an ambiguous ledger answer keeps the credential; the run decides
     return owned is not None and owned[1]["status"] in ("queued", "started")
+
+
+def _customer_model(adapter, profile):
+    """The shared listener owns only the primary profile. Middleware scopes named mirrors."""
+    if not profile or profile == "default":
+        return adapter.config.extra.get("customer_model")
+    from gateway.run import _load_gateway_config
+    from hermes_cli.config import cfg_get
+    return cfg_get(_load_gateway_config(), "platforms", "api_server", "extra", "customer_model")
 
 
 def _cloud_request(self, request: web.Request, body: Any, _openai_error):

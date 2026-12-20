@@ -50,15 +50,13 @@ def build_kanban_policy(connection, params, config):
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
-    for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
+    # A model-only card inherits the worker provider, just as an unpinned card does.
+    worker = (config.get('kanban') or {}).get('worker_model') or {}
+    for name, value in (('model', task.model_override or worker.get('model')),
+                        ('provider', task.provider_override or worker.get('provider')),
+                        ('reasoning', task.reasoning_effort)):
         if value:
             params_policy[name] = value
-    # A worker default belongs to the serving profile. Never mix it into an explicit task pick.
-    if not task.model_override:
-        worker = (config.get('kanban') or {}).get('worker_model') or {}
-        for key in ('model', 'provider'):
-            if worker.get(key):
-                params_policy[key] = worker[key]
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
     if policy.model is None:
