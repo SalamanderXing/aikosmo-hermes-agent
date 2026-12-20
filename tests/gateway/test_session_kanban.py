@@ -8,7 +8,8 @@ import pytest
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
-def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
+@pytest.mark.parametrize('pinned,worker_default', [(True, True), (False, True), (False, False)])
+def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch, pinned, worker_default):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
     from gateway.session_contract import SessionActor
@@ -27,7 +28,7 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     with closing(connect(board='owned')) as conn:
         task_id = kb.create_task(conn, title='Owned acceptance', body='Goal criteria', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'], goal_mode=True,
-            goal_max_turns=3, model_override='loop-model', provider_override='custom')
+            goal_max_turns=3, model_override='loop-model' if pinned else None, provider_override='custom' if pinned else None)
         kb.recompute_ready(conn)
         task = kb.claim_task(conn, task_id)
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')
@@ -36,10 +37,13 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
     from gateway.session_kanban import build_kanban_policy
     config = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal', 'file']},
               'agent': {'coding_context': 'focus'}}  # the worktree must not collapse a worker into the coding posture
+    if worker_default:
+        config['kanban'] = {'worker_model': {'model': 'board-model', 'provider': 'board-provider'}}
     policy, _secrets = build_kanban_policy(connection, params, config)
     context = json.loads(policy.kanban_json)
     assert policy.source == 'kanban' and policy.cwd == str(workspace)
-    assert policy.model == task.model_override and policy.provider == task.provider_override
+    expected = ('board-model', 'board-provider') if worker_default and not pinned else ('loop-model', 'custom')
+    assert (policy.model, policy.provider) == expected
     assert {'kanban', 'terminal', 'file'} <= set(policy.toolsets)
     assert context['task_id'] == task.id and context['run_id'] == task.current_run_id
     assert context['board'] == 'owned' and context['claim_lock'] == task.claim_lock

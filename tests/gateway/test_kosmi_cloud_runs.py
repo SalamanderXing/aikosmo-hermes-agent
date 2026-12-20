@@ -105,7 +105,8 @@ async def start_gateway(instance):
     runner._running = True
     # On a restart this is boot recovery: lost turns are fenced unknown, unattended ones settle interrupted.
     authority = await initialize_session_authority(runner, profile_id="default", instance_id=instance)
-    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY, "port": 0}))
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY, "port": 0,
+        "customer_model": {"model": "customer-wire-stub"}}))
     adapter.gateway_runner = runner
     adapter.set_message_handler(runner._handle_message)
     runner.adapters[Platform.API_SERVER] = adapter
@@ -223,9 +224,17 @@ async def probe(peer):
         for lane, path, extra in (("customer", "/v1/runs/cloud/customer", {"cloud_restricted_hotel_slugs": ["my-hotel"]}),
                                   ("staff", "/v1/runs/cloud", {})):
             before = len(peer.requests)
-            ref_run = await finish(await start(path, {"session_id": f"refs-{lane}", "cloud_access_token": "alice-token",
-                                                      "input": f"REF_PROBE @file:{Path.cwd() / 'staff-private.txt'}", **extra}))
+            body = {"session_id": f"refs-{lane}", "cloud_access_token": "alice-token",
+                    "input": f"REF_PROBE @file:{Path.cwd() / 'staff-private.txt'}", **extra}
+            headers = {**auth, "Idempotency-Key": f"refs-{lane}"}
+            first = await start(path, body, headers)
+            ref_run = await finish(first)
             assert ref_run["status"] == "completed", ref_run
+            expected_model = "customer-wire-stub" if lane == "customer" else "local-wire-stub"
+            assert {r["model"] for r in peer.requests[before:]} == {expected_model}
+            previous = _adapter.config.extra.pop("customer_model")
+            assert await start(path, body, headers) == first
+            _adapter.config.extra["customer_model"] = previous
             inlined = "STAFF_PRIVATE_REF_SENTINEL" in json.dumps([r["messages"] for r in peer.requests[before:]])
             stored = "STAFF_PRIVATE_REF_SENTINEL" in json.dumps(_messages(authority, f"refs-{lane}"))
             assert (inlined, stored) == ((False, False) if lane == "customer" else (True, True)), (lane, inlined, stored)

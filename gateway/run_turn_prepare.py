@@ -175,6 +175,9 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs) -> tuple[str
             thread_id=str(source.thread_id) if getattr(source, "thread_id", None) else None,
             parent_id=str(source.parent_chat_id) if getattr(source, "parent_chat_id", None) else None,
         )
+        # Webhook chat IDs are unique per delivery. The adapter supplies the stable route ID.
+        if not ch and source.platform == Platform.WEBHOOK and source.user_id:
+            ch = _get_channel_override(cfg, source.platform, source.user_id)
         if ch:
             if ch.model:
                 model = ch.model

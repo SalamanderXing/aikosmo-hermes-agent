@@ -53,6 +53,12 @@ def build_kanban_policy(connection, params, config):
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params_policy[name] = value
+    # A worker default belongs to the serving profile. Never mix it into an explicit task pick.
+    if not task.model_override:
+        worker = (config.get('kanban') or {}).get('worker_model') or {}
+        for key in ('model', 'provider'):
+            if worker.get(key):
+                params_policy[key] = worker[key]
     private = {}
     policy = build_policy(params_policy, config, private_secrets=private)
     if policy.model is None:

@@ -835,6 +835,11 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             retention_until=_room_retention_until(request))
         if outcome == "conflict" or (outcome == "reused" and record is not None):
             return _replay_or_conflict(self, request, outcome, record, gateway_session_key, _openai_error)
+    # Apply the customer default after replay lookup, without changing the caller's fingerprint.
+    if cloud and cloud[0] == "customer" and not route and not (
+            agent_overrides.get("requested_model") or agent_overrides.get("requested_provider")):
+        defaults = _api_server._request_agent_overrides(self.config.extra.get("customer_model"))
+        agent_overrides = {**defaults, **agent_overrides}
     # Enforce concurrency only for a genuinely new run.
     limited = self._concurrency_limited_response()
     if limited is not None:
