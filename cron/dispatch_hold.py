@@ -32,7 +32,7 @@ MAX_EXTENSION_SECONDS = 1800.0
 _hold_since: dict[str, float] = {}
 
 
-def note_held(now: Optional[float] = None) -> None:
+def note_held(now: Optional[float] = None, *, strict=False) -> None:
     """Record that this tick skipped dispatch for the active cron store (a drain is holding it)."""
     from cron.jobs import _current_cron_store
     from utils import atomic_json_write
@@ -46,7 +46,7 @@ def note_held(now: Optional[float] = None) -> None:
         if held and now - held["last"] <= 2 * TICK_SLACK_SECONDS:
             since = held["since"]
         _hold_since[str(cron_dir)] = since
-    with contextlib.suppress(OSError):  # an unwritable store is reported by the tick itself
+    with contextlib.nullcontext() if strict else contextlib.suppress(OSError):
         atomic_json_write(Path(cron_dir) / _FILE, {"since": _hold_since[str(cron_dir)], "last": now})
 
 
@@ -57,13 +57,13 @@ def note_dispatching() -> None:
     _hold_since.pop(str(_current_cron_store().cron_dir), None)
 
 
-def note_held_profiles(profiles) -> None:
+def note_held_profiles(profiles, *, strict=False) -> None:
     """``note_held`` for each ``(name, home)`` a multiplex ticker serves, inside its cron scope."""
     from cron.scheduler_provider import _profile_cron_scope
 
     for _name, home in profiles:
         with _profile_cron_scope(home):
-            note_held()
+            note_held(strict=strict)
 
 
 def read(cron_dir: Path) -> Optional[dict]:

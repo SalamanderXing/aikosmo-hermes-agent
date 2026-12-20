@@ -788,7 +788,13 @@ class WebhookAdapter(BasePlatformAdapter):
         return prompt
 
     async def _handle_webhook(self, request: web.Request) -> web.Response:
-        """POST /webhooks/{route_name} — receive and process a webhook event."""
+        from gateway.kosmi_rollout import admission
+        with admission() as allowed:
+            if not allowed:
+                return web.json_response({"error": "gateway_draining"}, status=503)
+            return await self._receive_webhook(request)
+
+    async def _receive_webhook(self, request: web.Request) -> web.Response:
         route_name, route_config, profile, error_response = self._resolve_route(request)
         if error_response is None:
             raw_body, error_response = await self._read_authenticated_body(request, route_name, route_config)

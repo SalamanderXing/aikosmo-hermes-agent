@@ -15,6 +15,7 @@ import threading
 from types import SimpleNamespace
 import uuid
 
+from gateway.kosmi_rollout import producer
 from gateway.session_contract import (
     CANONICAL_GATEWAY_PROTOCOL, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle, SessionRef, Submission,
     SubscriptionSnapshot,
@@ -535,10 +536,12 @@ class SessionAuthority:
             if waiter is not None and not waiter.done():
                 waiter.set_exception(AuthorityRefusal(reason))
 
+    @producer
     async def admit_automation(self, adapter, event, identity, replaces=None, fold=None):
         from gateway.session_automation import admit_automation
         return await admit_automation(self, adapter, event, identity, replaces, fold)
 
+    @producer
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""
         from gateway.session_ingress_media import abandon_capture, capture_lease
@@ -720,6 +723,7 @@ class SessionAuthority:
                 results[sid] = exc.reason
         return results
 
+    @producer
     async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,
                      _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None):
         """``queue_while_restarting``: the caller is an interactive client attached to a restart's

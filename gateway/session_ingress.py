@@ -43,6 +43,15 @@ ALREADY_ADMITTED_REPLY = ('⚠️ Hermes already received a different message un
 
 
 async def admit_message(authority, event):
+    from gateway.kosmi_rollout import admission
+    with admission(continuation=True) as allowed:
+        if not allowed:
+            from agent.i18n import t
+            return t('gateway.busy.draining_maintenance')
+        return await _admit_message(authority, event)
+
+
+async def _admit_message(authority, event):
     from gateway.session_authority import messaging_admission
     accepted, committed = busy_acceptance.get(), busy_commit.get()
     busy_acceptance.set(None)  # the drain task this schedules must not inherit the busy caller's future

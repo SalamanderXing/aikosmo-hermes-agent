@@ -4059,9 +4059,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return False
         try:
             from gateway.platforms.api_server_config_guard import config_unavailable_middleware
+            @web.middleware
+            async def rollout(request, handler):
+                from gateway.kosmi_rollout import admission
+                if request.method in ('GET', 'HEAD', 'OPTIONS') or request.path.endswith(
+                        ('/approve', '/approval', '/clarify', '/respond', '/stop')):
+                    return await handler(request)
+                with admission() as allowed:
+                    if not allowed:
+                        return _error_response("Gateway is draining existing work; retry shortly.", 503,
+                                             code="gateway_draining")
+                    return await handler(request)
+
             mws = [mw for mw in (  # the config guard outermost: entering a profile scope reads config
                 config_unavailable_middleware, self._make_profile_prefix_middleware(), cors_middleware,
-                body_limit_middleware, security_headers_middleware) if mw is not None]
+                body_limit_middleware, security_headers_middleware, rollout) if mw is not None]
             self._app = web.Application(middlewares=mws, client_max_size=MAX_REQUEST_BYTES)
             assert self._app is not None
             # Native routes + multiplex /p/<profile>/ mirrors (the prefix middleware validates and
