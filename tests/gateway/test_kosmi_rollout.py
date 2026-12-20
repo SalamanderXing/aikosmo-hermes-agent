@@ -1,5 +1,6 @@
 """Use the real runner, accounting and local control socket with offline adapters."""
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,7 +18,9 @@ def runner(monkeypatch, tmp_path):
     monkeypatch.setattr(drain, '_owner', None)
     monkeypatch.setattr(drain, '_boot', None)
     monkeypatch.setattr(drain, '_stopping', False)
-    monkeypatch.setattr(drain, 'SOCKET', tmp_path / 'control.sock')
+    # A long CI checkout plus the pytest node name can exceed sockaddr_un.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(drain, 'SOCKET', Path('control.sock'))
     monkeypatch.setattr(drain, 'stamp_hold', Mock())
     monkeypatch.setenv('KOSMI_SUPERVISOR_PID', '9999')
     instance.adapters = {
@@ -85,7 +88,8 @@ async def test_socket_orphan_recovers(runner, monkeypatch):
             assert not runner._external_drain_active
     finally:
         server.cancel()
-        await asyncio.gather(server, return_exceptions=True)
+        with pytest.raises(asyncio.CancelledError):
+            await server
 
 
 @pytest.mark.asyncio
@@ -189,4 +193,5 @@ async def test_abandoned_stop_handshake_releases_gateway_without_signalling(runn
         stop.assert_not_called()
     finally:
         server.cancel()
-        await asyncio.gather(server, return_exceptions=True)
+        with pytest.raises(asyncio.CancelledError):
+            await server
