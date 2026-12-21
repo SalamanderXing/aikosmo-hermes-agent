@@ -356,6 +356,17 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
             requested=task_provider, target_model=task_model,
             explicit_api_key=task_api_key, explicit_base_url=task_base_url,
         )
+        # Named endpoints share the "custom" adapter. Keep the warm replay only
+        # for the same entry and deployment, never across explicit credentials.
+        if agent.provider == rp.get("provider") == "custom" and not task_api_key:
+            from hermes_cli.providers import custom_provider_slug
+            from hermes_cli.route_identity import normalize_route_base_url
+            requested = getattr(agent, "requested_provider", None)
+            if (requested and custom_provider_slug(requested) == custom_provider_slug(task_provider)
+                    and parent["model"] == (rp.get("model") or task_model)
+                    and parent["api_mode"] == rp.get("api_mode") and parent["base_url"]
+                    and normalize_route_base_url(parent["base_url"]) == normalize_route_base_url(rp.get("base_url"))):
+                return parent
         return {
             "provider": rp.get("provider") or task_provider, "model": rp.get("model") or task_model,
             **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},

@@ -454,3 +454,14 @@ curl -X POST -H "Content-Type: application/json" -H "X-Hermes-Session-Token: $TO
 ```
 
 The session token is injected into the dashboard HTML at startup and rotates on every server restart. Grab it from the browser devtools (`window.__HERMES_SESSION_TOKEN__`) if you're scripting against a running dashboard.
+
+## AI Kosmo gateway defaults
+
+The serving profile can set a model and provider pair under `kanban.worker_model`
+for workers. A card overrides each field independently. Set the customer route under
+`platforms.api_server.extra.customer_model` for newly accepted Cloud customer runs
+without an explicit route. Replaying a request keeps the original run.
+Webhook model selection checks `platforms.webhook.channel_overrides` for
+`webhook:<route-name>` after delivery-specific keys, then `webhook:*` for any
+other route (including dynamic subscriptions). The adapter supplies the
+route name. Delivery destinations and approval settings stay unchanged.

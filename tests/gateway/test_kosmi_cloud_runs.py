@@ -55,6 +55,23 @@ def test_cloud_runs_identity_customer_runtime_text_and_restart(tmp_path):
     assert repo.exists()
 
 
+def test_customer_default_is_scoped_to_the_serving_profile(tmp_path):
+    from types import SimpleNamespace
+    from gateway.platforms.api_server_runs import _customer_model
+    from gateway.run import _profile_runtime_scope
+
+    primary = {"model": "listener-model", "provider": "listener-provider"}
+    adapter = SimpleNamespace(config=SimpleNamespace(extra={"customer_model": primary}))
+    assert _customer_model(adapter, None) == _customer_model(adapter, "default") == primary
+    for name, route in (("named", {"model": "named-model"}), ("unconfigured", None)):
+        home = tmp_path / name
+        home.mkdir()
+        extra = {"customer_model": route} if route else {}
+        (home / "config.yaml").write_text(json.dumps({"platforms": {"api_server": {"extra": extra}}}))
+        with _profile_runtime_scope(home, hydrate_secrets=False):
+            assert _customer_model(adapter, name) == route
+
+
 def test_text_snapshot_scrubs_thinking_and_caps_its_buffer():
     from gateway.platforms.api_server_text import MAX_TEXT_CHARS, RunText
     state = RunText()
@@ -105,7 +122,8 @@ async def start_gateway(instance):
     runner._running = True
     # On a restart this is boot recovery: lost turns are fenced unknown, unattended ones settle interrupted.
     authority = await initialize_session_authority(runner, profile_id="default", instance_id=instance)
-    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY, "port": 0}))
+    adapter = APIServerAdapter(PlatformConfig(enabled=True, extra={"key": KEY, "port": 0,
+        "customer_model": {"model": "customer-wire-stub"}}))
     adapter.gateway_runner = runner
     adapter.set_message_handler(runner._handle_message)
     runner.adapters[Platform.API_SERVER] = adapter
@@ -223,9 +241,17 @@ async def probe(peer):
         for lane, path, extra in (("customer", "/v1/runs/cloud/customer", {"cloud_restricted_hotel_slugs": ["my-hotel"]}),
                                   ("staff", "/v1/runs/cloud", {})):
             before = len(peer.requests)
-            ref_run = await finish(await start(path, {"session_id": f"refs-{lane}", "cloud_access_token": "alice-token",
-                                                      "input": f"REF_PROBE @file:{Path.cwd() / 'staff-private.txt'}", **extra}))
+            body = {"session_id": f"refs-{lane}", "cloud_access_token": "alice-token",
+                    "input": f"REF_PROBE @file:{Path.cwd() / 'staff-private.txt'}", **extra}
+            headers = {**auth, "Idempotency-Key": f"refs-{lane}"}
+            first = await start(path, body, headers)
+            ref_run = await finish(first)
             assert ref_run["status"] == "completed", ref_run
+            expected_model = "customer-wire-stub" if lane == "customer" else "local-wire-stub"
+            assert {r["model"] for r in peer.requests[before:]} == {expected_model}
+            previous = _adapter.config.extra.pop("customer_model")
+            assert await start(path, body, headers) == first
+            _adapter.config.extra["customer_model"] = previous
             inlined = "STAFF_PRIVATE_REF_SENTINEL" in json.dumps([r["messages"] for r in peer.requests[before:]])
             stored = "STAFF_PRIVATE_REF_SENTINEL" in json.dumps(_messages(authority, f"refs-{lane}"))
             assert (inlined, stored) == ((False, False) if lane == "customer" else (True, True)), (lane, inlined, stored)
