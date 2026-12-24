@@ -32,9 +32,10 @@ _TRANSCRIPT_FIELDS = frozenset({'messages', 'last_reasoning', 'tools', '_turn_us
 
 
 def _compact_result(conn, admission_id):
-    """A retired result keeps the exact-retry outcome (final response, flags, usage/accounting)
-    but not the transcript copies a turn result carries (cumulative ``messages``, reasoning, the
-    settled ``_turn_user_row``)."""
+    """A retired result keeps the exact-retry outcome (flags, usage/accounting) but not the
+    transcript copies a turn result carries (cumulative ``messages``, reasoning, the settled
+    ``_turn_user_row``). Kosmi: nor the reply text: a delete is an erase, so an exact retry of a
+    deleted chat's key still never runs again but answers with an empty reply."""
     from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, encode_result, load_result
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
     if saved is None:
@@ -42,7 +43,8 @@ def _compact_result(conn, admission_id):
     value = load_result(saved[0])
     result = value.get('result')
     if isinstance(result, dict):
-        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS}, 'messages': []}
+        value['result'] = {**{k: v for k, v in result.items() if k not in _TRANSCRIPT_FIELDS},
+                           'messages': [], **({'final_response': ''} if 'final_response' in result else {})}
     conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(encode_result(value)), RESULT_PREFIX + admission_id))
 
 
