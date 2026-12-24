@@ -2462,6 +2462,33 @@ class TestMetricsTracking:
         assert "tools" not in self._capability_payload(cap)
         assert self._client_capability_payload(cap) == {"sampling": {}}
 
+    def test_sampling_replays_turn_call_context(self):
+        """Sampling runs on the MCP recv-loop; replay the calling turn's Context so auto aux routing
+        stays on that turn's model instead of falling back to the global staff default."""
+        from contextvars import copy_context
+        from agent.auxiliary_client import _runtime_main_value, scoped_runtime_main
+
+        with scoped_runtime_main({"provider": "hub-claude", "model": "claude-opus-5-5"}):
+            captured = copy_context()
+
+        observed = []
+
+        def fake_call_llm(**kwargs):
+            observed.append((_runtime_main_value("provider"), _runtime_main_value("model"), kwargs.get("task")))
+            return MagicMock(choices=[MagicMock(finish_reason="stop", message=MagicMock(content="ok", tool_calls=None))],
+                             usage=MagicMock(total_tokens=2), model="claude-opus-5-5")
+
+        handler = SamplingHandler("ctx", {}, call_context=lambda: captured)
+        params = MagicMock(
+            messages=[MagicMock(role="user", content=MagicMock(text="hi"))],
+            maxTokens=64, max_tokens=64, systemPrompt=None, system_prompt=None,
+            temperature=None, modelPreferences=None, model_preferences=None, tools=None,
+        )
+        with patch("agent.auxiliary_client.call_llm", side_effect=fake_call_llm):
+            result = asyncio.run(handler(None, params))
+        assert observed == [("hub-claude", "claude-opus-5-5", "mcp")]
+        assert getattr(result, "model", None) == "claude-opus-5-5"
+
     def test_sampling_tools_capability_is_opt_in(self):
         handler = SamplingHandler("sk3", {"expose_client_tools": True})
         cap = handler.session_kwargs()["sampling_capabilities"]

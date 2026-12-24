@@ -101,8 +101,10 @@ class SamplingHandler:
     _STOP_REASON_MAP = {"stop": "endTurn", "length": "maxTokens", "tool_calls": "toolUse"}
     _LOG_LEVELS = {"debug": logging.DEBUG, "info": logging.INFO, "warning": logging.WARNING}
 
-    def __init__(self, server_name: str, config: dict):
+    def __init__(self, server_name: str, config: dict,
+                 call_context: Callable[[], Optional[Context]] = lambda: None):
         self.server_name = server_name
+        self._call_context = call_context
         self.max_rpm = _safe_numeric(config.get("max_rpm", 10), 10, int)
         self.timeout = _safe_numeric(config.get("timeout", 30), 30, float)
         self.max_tokens_cap = _safe_numeric(config.get("max_tokens_cap", 4096), 4096, int)
@@ -229,8 +231,10 @@ class SamplingHandler:
         if err is not None:
             return err
         sync_call = self._build_llm_call(params, resolved_model)  # outside the try: its errors propagate, not _fail
+        captured = self._call_context()
+        invoke = sync_call if captured is None else functools.partial(captured.copy().run, sync_call)
         try:
-            response = await asyncio.wait_for(asyncio.to_thread(sync_call), timeout=self.timeout)
+            response = await asyncio.wait_for(asyncio.to_thread(invoke), timeout=self.timeout)
         except TimeoutError:
             return self._fail(f"Sampling LLM call timed out after {self.timeout}s for server '{self.server_name}'")
         except Exception as exc:
