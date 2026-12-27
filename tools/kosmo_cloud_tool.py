@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -85,14 +86,59 @@ registry.register(
 )
 
 
+_PDF_RENDER_TIMEOUT_SECONDS = 60
+_PROTECTED = ("This file is protected with a password, so it cannot be opened. Tell the customer that, and ask for a "
+              "copy without a password.")
+_DAMAGED = ("This file is damaged or incomplete, so it cannot be opened. Tell the customer that, and ask them to export "
+            "or save it again and upload the new copy.")
+
+_UNREADABLE_SCAN = ("This PDF contains scanned pages (pictures without text) and could NOT be read. Tell the customer that, "
+                    "and ask for the original document with selectable text or for the text itself.")
+
+
+def _scanned_pdf_pages(path: Path, first_page: int):
+    """The pages of a PDF whose text cannot be extracted (scanned pages), as images for the model.
+
+    One scanned page makes the extractor refuse the whole document, so every page in range is shown, not
+    only the scanned ones. Returns the multimodal tool result, or the error to report. ``text_summary`` is
+    what a model without image input gets instead: it must say that the pages were NOT read."""
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name("kosmo_pdf_pages.py")), str(path), str(first_page)],
+            env={}, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            timeout=_PDF_RENDER_TIMEOUT_SECONDS, check=True)
+        result = json.loads(completed.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        logger.warning("Customer PDF pages could not be rendered: %s", type(error).__name__)
+        return json.dumps({"error": _UNREADABLE_SCAN})
+    if "error" in result:
+        logger.warning("Customer PDF could not be opened: %s", result["error"])
+        return json.dumps({"error": _PROTECTED if result["error"] == "protected" else _DAMAGED})
+    total, first, last = result["total"], result["first"], result["last"]
+    if first > total:
+        return json.dumps({"error": f"This document has {total} pages."})
+    shown = f"page {first}" if first == last else f"pages {first} to {last}"
+    note = f"This PDF contains scanned pages without text. Below: {shown} of {total}, as images. Read them there."
+    if last < total:
+        note += f" The rest is NOT shown yet: call again with page={last + 1}."
+    note += " Say so if something is not legible instead of guessing."
+    images = [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}} for page in result["pages"]]
+    return {
+        "_multimodal": True,
+        "content": [{"type": "text", "text": note}, *images],
+        "text_summary": _UNREADABLE_SCAN,
+    }
+
+
 def cloud_read_attachment(args, **kwargs):
     root = kosmo_attachment_root.get()
     if not root or not kosmo_cli_access_token.get():
         return json.dumps({"error": "Attachments are not available in this conversation."})
     path = args.get("path")
     offset = args.get("offset", 1)
-    if not isinstance(path, str) or not path or type(offset) is not int or offset < 1:
-        return json.dumps({"error": "Choose an attached file and a positive line offset."})
+    page = args.get("page", 1)
+    if not isinstance(path, str) or not path or type(offset) is not int or offset < 1 or type(page) is not int or page < 1:
+        return json.dumps({"error": "Choose an attached file and a positive line offset or page."})
     try:
         candidate = Path(path)
         resolved = candidate.resolve()
@@ -101,7 +147,15 @@ def cloud_read_attachment(args, **kwargs):
         from tools.file_tools import read_file_tool
         result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
         if "error" in result:
-            logger.warning("Customer attachment extraction failed")
+            # The extractor's reason names its exception type; the file name and content stay out of the log.
+            reason = re.search(r"\b(\w+Error): ", result["error"])
+            logger.warning("Customer attachment extraction failed: %s", reason.group(1) if reason else "unknown")
+            if resolved.suffix.lower() == ".pdf":
+                return _scanned_pdf_pages(resolved, page)
+            if reason and reason.group(1) == "EncryptedError":
+                return json.dumps({"error": _PROTECTED})
+            if reason and reason.group(1) == "MalformedError":
+                return json.dumps({"error": _DAMAGED})
             return json.dumps({"error": "This attachment could not be read. Try a text version or a different file."})
         return json.dumps({key: result[key] for key in ("content", "total_lines", "truncated", "next_offset", "hint") if key in result})
     except (OSError, ValueError):
@@ -114,12 +168,13 @@ registry.register(
     toolset="kosmo-cloud-customer",
     schema={
         "name": "cloud_read_attachment",
-        "description": "Read a document uploaded in this conversation. Use the path from its attached-file reference. Supports text, PDF and Office documents; images are visible directly. Only this conversation's uploads can be read. Never changes files. Follow pagination hints for large documents.",
+        "description": "Read a document uploaded in this conversation. Use the path from its attached-file reference. Supports text, PDF and Office documents; images are visible directly. Only this conversation's uploads can be read. Never changes files. Follow pagination hints for large documents. A PDF with scanned pages comes back as page images, a few pages per call.",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path from the uploaded document's @file reference."},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to read, starting at 1."},
+                "page": {"type": "integer", "minimum": 1, "description": "Scanned PDFs only: first page to show, starting at 1."},
             },
             "required": ["path"],
             "additionalProperties": False,

@@ -200,6 +200,11 @@ def display_kind_for_event(event: Any) -> str | None:
         return kind
     if getattr(event, "internal", False) and _producer_card(event):
         return event.metadata["display_kind"]
+    # AI Kosmo: a Cloud chat turn is internal only for trust (gateway/session_ingress.py); a person sent it and
+    # waits for a reply, so an empty model answer is retried instead of ending in "[SILENT]".
+    from gateway.kosmi_cloud import cloud_chat_turn
+    if cloud_chat_turn():
+        return None
     if getattr(event, "internal", False) or getattr(event, "_heartbeat_session_id", None):
         return INTERNAL_NOTIFICATION_DISPLAY_KIND
     return None

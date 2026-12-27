@@ -82,6 +82,12 @@ def customer_turn() -> bool:
     return cloud_runtime(api_execution.get()) == "customer"
 
 
+def cloud_chat_turn() -> bool:
+    """Whether the executing turn is a Cloud chat message, staff or customer."""
+    from gateway.session_api_turn import api_execution
+    return cloud_runtime(api_execution.get()) is not None
+
+
 @contextmanager
 def cloud_turn(row, prepared) -> Iterator[Optional[str]]:
     """Bind a Cloud admission's caller credential for its turn. Yields None to run the turn, or the

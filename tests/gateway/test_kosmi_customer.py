@@ -5,6 +5,7 @@ covered end to end by ``test_kosmi_cloud_runs.py``.
 """
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 
 
@@ -88,6 +89,101 @@ def test_attachment_reader_scope_and_document_extraction(tmp_path, monkeypatch):
         kosmo_attachment_root.reset(scope)
         kosmo_cli_access_token.reset(token)
     assert "error" in json.loads(cloud_read_attachment({"path": str(text)}))
+
+
+def _pdf(pages, password=None):
+    """A PDF of ``"text"`` pages (extractable) and ``"scan"`` pages (a picture only), without a PDF library:
+    PDFium writes it, so the test needs nothing the runtime does not have."""
+    import ctypes
+    import io
+    import pypdfium2 as pdfium
+    import pypdfium2.raw as raw
+    from PIL import Image
+    document = pdfium.PdfDocument.new()
+    for kind in pages:
+        page = document.new_page(595, 842)
+        if kind == "scan":
+            image = pdfium.PdfImage.new(document)
+            image.set_bitmap(pdfium.PdfBitmap.from_pil(Image.new("RGB", (620, 877), "white")))
+            image.set_matrix(pdfium.PdfMatrix().scale(595, 842))
+            page.insert_obj(image)
+        else:
+            for line in range(20):
+                text = raw.FPDFPageObj_NewTextObj(document, b"Helvetica", 12)
+                words = (f"Breakfast line {line} is served from 7:30" + "\0").encode("utf-16-le")
+                raw.FPDFText_SetText(text, ctypes.cast(words, raw.FPDF_WIDESTRING))
+                raw.FPDFPageObj_Transform(text, 1, 0, 0, 1, 60, 780 - 22 * line)
+                raw.FPDFPage_InsertObject(page, text)
+        page.gen_content()
+    data = io.BytesIO()
+    document.save(data)
+    return data.getvalue()
+
+
+# AES-256 needs a crypto library to write, so the protected file is a fixed synthetic one (user password "secret").
+_PROTECTED_PDF = Path(__file__).parent / "fixtures" / "kosmi_password_protected.pdf"
+
+
+def test_attachment_reader_shows_scanned_pages_and_names_the_reason_it_cannot_read(tmp_path, monkeypatch):
+    import base64
+    import io
+    from PIL import Image
+    from tools.kosmo_cloud_tool import cloud_read_attachment
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    files = {
+        "text.pdf": _pdf(["text", "text"]),
+        "scans.pdf": _pdf(["scan"] * 7),
+        "one-scan.pdf": _pdf(["text", "scan", "text"]),
+        "damaged.pdf": _pdf(["text"])[:400],
+        "protected.pdf": _PROTECTED_PDF.read_bytes(),
+    }
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(tmp_path))
+    def read(name, **args):
+        return cloud_read_attachment({"path": str(tmp_path / name), **args})
+    def images(result):
+        assert result["_multimodal"] is True, result
+        urls = [part["image_url"]["url"] for part in result["content"][1:]]
+        return [Image.open(io.BytesIO(base64.b64decode(url.removeprefix("data:image/jpeg;base64,")))) for url in urls]
+    try:
+        assert "Breakfast line 3" in json.loads(read("text.pdf"))["content"]
+        first = read("scans.pdf")
+        assert len(images(first)) == 5 and "page=6" in first["content"][0]["text"]
+        assert max(images(first)[0].size) <= 1568
+        rest = read("scans.pdf", page=6)
+        assert len(images(rest)) == 2 and "NOT shown" not in rest["content"][0]["text"]
+        assert "could NOT be read" in first["text_summary"], "a model without image input must not claim it read them"
+        # One scanned page used to hide the text pages as well.
+        assert len(images(read("one-scan.pdf"))) == 3
+        assert "7 pages" in json.loads(read("scans.pdf", page=8))["error"]
+        assert "password" in json.loads(read("protected.pdf"))["error"]
+        assert "damaged" in json.loads(read("damaged.pdf"))["error"]
+        for page in (0, -1, "1", True):
+            assert "error" in json.loads(read("scans.pdf", page=page))
+        monkeypatch.setattr("tools.kosmo_cloud_tool._PDF_RENDER_TIMEOUT_SECONDS", 0.001)
+        assert "could NOT be read" in json.loads(read("scans.pdf"))["error"]
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
+
+
+def test_attachment_reader_reaches_the_end_of_a_long_paragraph(tmp_path, monkeypatch):
+    from tests.tools.test_read_extract import _write_docx
+    from tools.kosmo_cloud_tool import cloud_read_attachment
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    document = tmp_path / "rules.docx"
+    paragraph = "House rule. " * 400 + "LAST SENTENCE"
+    _write_docx(document, '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
+                f'<w:p><w:r><w:t>{paragraph}</w:t></w:r></w:p></w:body></w:document>')
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(tmp_path))
+    try:
+        assert "LAST SENTENCE" in json.loads(cloud_read_attachment({"path": str(document)}))["content"]
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
 
 
 def test_concurrent_attachment_readers_cannot_cross_sessions(tmp_path, monkeypatch):
