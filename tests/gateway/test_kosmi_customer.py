@@ -120,6 +120,26 @@ def _pdf(pages, password=None):
     return data.getvalue()
 
 
+def _picture_pdf(width, height):
+    """One page holding a blank picture of the given size, compressed to almost nothing."""
+    import zlib
+    packer = zlib.compressobj(9)
+    data = b"".join([*(packer.compress(bytes(width * 3)) for _ in range(height)), packer.flush()])
+    objects = [
+        b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</XObject<</I 4 0 R>>>>/Contents 5 0 R>>",
+        b"<</Type/XObject/Subtype/Image/Width %d/Height %d/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode"
+        b"/Length %d>>stream\n%s\nendstream" % (width, height, len(data), data),
+        b"<</Length 30>>stream\nq 595 0 0 842 0 0 cm /I Do Q   \nendstream"]
+    out, offsets = b"%PDF-1.7\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj%s endobj\n" % (number, body)
+    table = b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return (out + b"xref\n0 6\n0000000000 65535 f \n" + table
+            + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % len(out))
+
+
 # AES-256 needs a crypto library to write, so the protected file is a fixed synthetic one (user password "secret").
 _PROTECTED_PDF = Path(__file__).parent / "fixtures" / "kosmi_password_protected.pdf"
 
@@ -162,6 +182,17 @@ def test_attachment_reader_shows_scanned_pages_and_names_the_reason_it_cannot_re
         assert "damaged" in json.loads(read("damaged.pdf"))["error"]
         for page in (0, -1, "1", True):
             assert "error" in json.loads(read("scans.pdf", page=page))
+        # A picture that decodes to 1.9 GB renders within the limit; hitting a limit ends in an answer.
+        (tmp_path / "huge.pdf").write_bytes(_picture_pdf(25_000, 25_000))
+        assert len(images(read("huge.pdf"))) == 1
+        script = Path(__file__).resolve().parents[2] / "tools/kosmo_pdf_pages.py"
+        starved = tmp_path / "kosmo_cloud_tool.py"
+        (tmp_path / "kosmo_pdf_pages.py").write_text(
+            script.read_text().replace("MEMORY_LIMIT_BYTES = 1024 ** 3", "MEMORY_LIMIT_BYTES = 40 * 1024 ** 2"))
+        monkeypatch.setattr("tools.kosmo_cloud_tool.__file__", str(starved))
+        assert "could NOT be read" in json.loads(read("scans.pdf"))["error"]
+        monkeypatch.undo()
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
         monkeypatch.setattr("tools.kosmo_cloud_tool._PDF_RENDER_TIMEOUT_SECONDS", 0.001)
         assert "could NOT be read" in json.loads(read("scans.pdf"))["error"]
     finally:

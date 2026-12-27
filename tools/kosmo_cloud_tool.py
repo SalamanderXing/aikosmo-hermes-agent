@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -87,6 +88,8 @@ registry.register(
 
 
 _PDF_RENDER_TIMEOUT_SECONDS = 60
+# Each render may use up to kosmo_pdf_pages.MEMORY_LIMIT_BYTES beside the gateway: one at a time.
+_pdf_render_slot = threading.Lock()
 _PROTECTED = ("This file is protected with a password, so it cannot be opened. Tell the customer that, and ask for a "
               "copy without a password.")
 _DAMAGED = ("This file is damaged or incomplete, so it cannot be opened. Tell the customer that, and ask them to export "
@@ -102,6 +105,8 @@ def _scanned_pdf_pages(path: Path, first_page: int):
     One scanned page makes the extractor refuse the whole document, so every page in range is shown, not
     only the scanned ones. Returns the multimodal tool result, or the error to report. ``text_summary`` is
     what a model without image input gets instead: it must say that the pages were NOT read."""
+    if not _pdf_render_slot.acquire(timeout=_PDF_RENDER_TIMEOUT_SECONDS):
+        return json.dumps({"error": "Other documents are being read right now. Try this one again in a minute."})
     try:
         completed = subprocess.run(
             [sys.executable, "-I", str(Path(__file__).with_name("kosmo_pdf_pages.py")), str(path), str(first_page)],
@@ -111,6 +116,8 @@ def _scanned_pdf_pages(path: Path, first_page: int):
     except (subprocess.SubprocessError, ValueError) as error:
         logger.warning("Customer PDF pages could not be rendered: %s", type(error).__name__)
         return json.dumps({"error": _UNREADABLE_SCAN})
+    finally:
+        _pdf_render_slot.release()
     if "error" in result:
         logger.warning("Customer PDF could not be opened: %s", result["error"])
         return json.dumps({"error": _PROTECTED if result["error"] == "protected" else _DAMAGED})
@@ -121,12 +128,14 @@ def _scanned_pdf_pages(path: Path, first_page: int):
     note = f"This PDF contains scanned pages without text. Below: {shown} of {total}, as images. Read them there."
     if last < total:
         note += f" The rest is NOT shown yet: call again with page={last + 1}."
-    note += " Say so if something is not legible instead of guessing."
+    # Hermes may resend this without its images when a route turns out not to take them.
+    note += (" If you see no page images here, the pages were NOT read: say so and ask for selectable text. Say so too "
+             "if something is not legible, instead of guessing.")
     images = [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}} for page in result["pages"]]
     return {
         "_multimodal": True,
         "content": [{"type": "text", "text": note}, *images],
-        "text_summary": _UNREADABLE_SCAN,
+        "text_summary": json.dumps({"error": _UNREADABLE_SCAN}),
     }
 
 

@@ -3,13 +3,16 @@
 Customers upload any file and PDFium is native code that is not thread-safe: a crash, a page that never
 finishes or two readers at once must not take down the gateway that serves every chat. The parent
 (``tools.kosmo_cloud_tool``) runs ``python -I kosmo_pdf_pages.py <file> <first page>`` with an empty
-environment and a time limit. Prints one JSON object: ``{"total", "first", "last", "pages": [base64]}`` or
+environment, a time limit and, set below, a memory limit. Prints one JSON object: ``{"total", "first", "last", "pages": [base64]}`` or
 ``{"error": "protected" | "damaged"}``."""
 import base64
 import io
 import json
+import resource
 import sys
 
+# A small file can hold a huge compressed picture, which PDFium decodes in full before scaling it.
+MEMORY_LIMIT_BYTES = 1024 ** 3
 PAGES_PER_CALL = 5
 LONG_EDGE_PX = 1568
 JPEG_QUALITY = 70
@@ -38,4 +41,6 @@ def render(path: str, first: int) -> dict:
 
 
 if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))  # it reads one file and writes none
     print(json.dumps(render(sys.argv[1], int(sys.argv[2]))))

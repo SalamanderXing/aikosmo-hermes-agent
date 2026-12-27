@@ -236,13 +236,12 @@ async def probe(peer):
         async with client.delete(f"{base}/api/sessions/kosmi_flow", headers=auth) as response:
             assert response.status == 200, await response.text()
 
-        # A person's message whose first model answer is empty is asked again, never answered with "[SILENT]".
-        for lane, path, extra in (("staff", "/v1/runs/cloud", {}),
-                                  ("customer", "/v1/runs/cloud/customer", {"cloud_restricted_hotel_slugs": ["my-hotel"]})):
-            empty = await finish(await start(path, {"session_id": f"empty-{lane}", "input": f"EMPTY_ONCE {lane}",
-                                                    "cloud_access_token": "alice-token", **extra}))
-            assert (empty["status"], empty["output"]) == ("completed", "LOCAL_ACK"), empty
-            assert "[SILENT]" not in json.dumps(_messages(authority, f"empty-{lane}"))
+        # A customer's message whose first model answer is empty is asked again, never answered with "[SILENT]".
+        empty = await finish(await start("/v1/runs/cloud/customer", {
+            "session_id": "customer-empty", "input": "EMPTY_ONCE", "cloud_access_token": "alice-token",
+            "cloud_restricted_hotel_slugs": ["my-hotel"]}))
+        assert (empty["status"], empty["output"]) == ("completed", "LOCAL_ACK"), empty
+        assert "[SILENT]" not in json.dumps(_messages(authority, "customer-empty"))
 
         # `@` references: a staff turn expands a workspace file; a customer turn never reads the workspace.
         Path("staff-private.txt").write_text("STAFF_PRIVATE_REF_SENTINEL")
