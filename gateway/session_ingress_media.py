@@ -570,13 +570,16 @@ def _unlink_unheld(references, held, identities, touched):
 def release_unheld_media(store, references, *, retain_history=True):
     """Delete unowned references, preserving accepted admission and retained transcript owners.
 
-    The history owner check is one read-snapshot pass over messages, outside the write lock; under
-    the lock only rows inserted after that snapshot (an indexed id range) are re-checked. A new
-    transcript mention of a retained image comes from an admission holding it (re-checked under the
-    lock) or from a copied row (branch/compress insert, caught by the range). *store* is a storage
-    interface handle: the held set is computed under its writer and the unlinks follow its commit,
-    skipping every path a capture published, reused or ended a lease on since the release began: an
-    admission that committed after the held set was read held such a lease until its commit."""
+    With ``retain_history``, the held paths are read first so references an admission still holds
+    skip the messages scan altogether. Any remaining candidates are checked in one read-snapshot
+    pass over messages, outside the write lock; under the lock the held set is read again and only
+    rows inserted after that snapshot (an indexed id range) are re-checked. A new transcript
+    mention of a retained image comes from an admission holding it (re-checked under the lock) or
+    from a copied row (branch/compress insert, caught by the range). *store* is a storage
+    interface handle: the final held set is computed under its writer and the unlinks follow its
+    commit, skipping every path a capture published, reused or ended a lease on since the release
+    began: an admission that committed after the held set was read held such a lease until its
+    commit."""
     root = _media_root()
     references = _collectable(references or (), root)
     if not references:
@@ -587,6 +590,10 @@ def release_unheld_media(store, references, *, retain_history=True):
     try:
         last_id = 0
         if retain_history:
+            held = store.admissions.held_media(media_root=str(root))
+            references = [reference for reference in references if reference['path'] not in held]
+            if not references:
+                return 0
             last_id, seen = store.admissions.history_mentions(references)
             references = [reference for reference in references if reference['path'] not in seen]
             if not references:

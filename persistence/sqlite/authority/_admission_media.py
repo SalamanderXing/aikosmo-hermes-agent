@@ -14,6 +14,7 @@ from session_rules.media import hosted_document_references
 
 __all__ = [
     "drop_retired_candidates",
+    "held_media",
     "history_mentions",
     "record_retired_media",
     "retired_candidates",
@@ -76,6 +77,12 @@ def _history_mentions(conn, references, after_id=0):
         text = content.decode('utf-8', 'replace') if isinstance(content, bytes) else str(content)
         mentioned.update(raw for needle, raw in needles.items() if needle in text)
     return mentioned
+
+
+def held_media(holder, *, media_root):
+    """Paths admissions still hold, from one read snapshot."""
+    with holder._read_ctx() as conn:
+        return _held_media_paths(conn, media_root)
 
 
 def history_mentions(holder, references):

@@ -236,6 +236,7 @@ _READS = {
     "unfinalized_webhook_admissions": lambda a, v: a.unfinalized_webhook_admissions(),
     "terminal_ids": lambda a, v: a.terminal_ids([v["first"]["admission_id"]] * 600),
     "api_compaction_candidates": lambda a, v: a.api_compaction_candidates(),
+    "held_media": lambda a, v: a.held_media(media_root="/media"),
     "history_mentions": lambda a, v: a.history_mentions([{"path": "/m/" + "a" * 64 + "/f", "sha256": "a" * 64}]),
     "settled_media": lambda a, v: a.settled_media(),
 }

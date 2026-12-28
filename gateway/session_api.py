@@ -102,6 +102,21 @@ def _pin_api_identity(runner, source, *, transport_profile=None):
     return identity.transport_profile if identity is not None else None
 
 
+class _AfterAdmissionLock:
+    """A yielded cleanup step that ``run_steps_off_loop`` runs off-loop after releasing
+    ``_api_admissions`` (and outside ``_ordered_writes``), while ``run_steps`` runs it inline."""
+
+    __slots__ = ('fn',)
+
+    def __init__(self, fn):
+        self.fn = fn
+
+
+def after_admission_lock(fn):
+    """Mark *fn* to run once the API admission lock is released (inline for sync ``run_steps``)."""
+    return _AfterAdmissionLock(fn)
+
+
 def run_steps(steps):
     """Drive a write-step generator (see ``run_steps_off_loop``) inline: tests and sync callers."""
     result = error = None
@@ -110,8 +125,9 @@ def run_steps(steps):
             write = steps.throw(error) if error is not None else steps.send(result)
         except StopIteration as done:
             return done.value
+        fn = write.fn if isinstance(write, _AfterAdmissionLock) else write
         try:
-            result, error = write(), None
+            result, error = fn(), None
         except Exception as exc:  # health: allow BLE001 -- not swallowed: thrown back into the steps, which re-raise it
             result, error = None, exc
 
@@ -119,29 +135,48 @@ def run_steps(steps):
 async def run_steps_off_loop(authority, steps, *, orphaned=None):
     """Drive a write-step generator on the owner loop, each yielded SQLite write in a worker thread
     in admission order (``tracked_write(ordered=True)``): a held writer must not freeze every session.
+    Steps wrapped in ``after_admission_lock`` run in a worker thread after ``_api_admissions`` is
+    released and outside ``_ordered_writes``, still tracked as owner work.
     The whole drive is one tracked, shielded task, so a cancelled caller cannot separate a commit
     from the steps after it; ``orphaned(result)`` then runs when the drive completes."""
     from gateway.session_runtime_workers import track_mutation, tracked_write
 
-    async def drive():
+    async def drive(deferred):
         result = error = None
         while True:
             try:
                 write = steps.throw(error) if error is not None else steps.send(result)
             except StopIteration as done:
                 return done.value
+            if isinstance(write, _AfterAdmissionLock):
+                deferred.append(write.fn)
+                result, error = None, None
+                continue
             try:
                 result, error = await tracked_write(authority, write, ordered=True), None
             except Exception as exc:  # health: allow BLE001 -- not swallowed: thrown back into the steps, which re-raise it
                 result, error = None, exc
+
     async def serialized():
         # One API admission drive at a time per authority: its lookups, binding and admission stay
         # one step relative to every other API door, as they were when admission ran on the loop.
+        deferred = []
         lock = getattr(authority, '_api_admissions', None)
         if lock is None:
             lock = authority._api_admissions = asyncio.Lock()
-        async with lock:
-            return await drive()
+        try:
+            async with lock:
+                value = await drive(deferred)
+        except BaseException:
+            for step in deferred:
+                try:
+                    await asyncio.to_thread(step)
+                except Exception:  # health: allow BLE001 -- cleanup failure must not replace the admission refusal
+                    logging.getLogger(__name__).exception('Post-refusal API admission cleanup failed')
+            raise
+        for step in deferred:
+            await asyncio.to_thread(step)
+        return value
     task = track_mutation(authority, serialized())
     try:
         return await asyncio.shield(task)

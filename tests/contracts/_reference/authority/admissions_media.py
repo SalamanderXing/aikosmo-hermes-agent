@@ -61,6 +61,9 @@ class AdmissionMediaMixin:
                 mentioned.update(raw for needle, raw in needles.items() if needle in text)
         return watermark, mentioned
 
+    def held_media(self, *, media_root: str) -> frozenset[str]:
+        return frozenset(self._held_paths(media_root))
+
     def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
         watermark, mentioned = self._mentions(references)
         return watermark, frozenset(mentioned)

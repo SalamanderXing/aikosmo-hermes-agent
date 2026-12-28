@@ -9,7 +9,9 @@ import re
 import uuid
 
 from gateway.config import Platform
-from gateway.session_api import bind_api_steps, restore_api_session, run_steps, run_steps_off_loop
+from gateway.session_api import (
+    after_admission_lock, bind_api_steps, restore_api_session, run_steps, run_steps_off_loop,
+)
 from gateway.session_authority import admission_row
 from gateway.session_persistence import authority_persistence
 from gateway.session_results import admission_result
@@ -210,7 +212,7 @@ def admit_api_steps(adapter, **kwargs):
         # Retained bytes belong to an accepted admission. A refused request (or an exact retry of a
         # retired one, whose references were erased) owns nothing, so its bytes are collected unless
         # another admission holds them.
-        release = partial(release_unheld_media, store, payload['api_turn_v1']['media'])
+        release = after_admission_lock(partial(release_unheld_media, store, payload['api_turn_v1']['media']))
         try:
             admitted = yield from _admit_api_payload(authority, adapter, sid, request_id, payload, settings, declared_key, kwargs)
         except Exception:

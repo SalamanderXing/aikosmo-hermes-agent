@@ -393,6 +393,10 @@ class AdmissionRepository(Protocol):
         """Terminal API admissions carrying an inline image beside committed media, or a client history outside ``responses:``."""
         ...
 
+    def held_media(self, *, media_root: str) -> frozenset[str]:
+        """One read: the media paths admissions still hold (live admissions' media, API media of every row, and live hosted prompts' documents under ``media_root``)."""
+        ...
+
     def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
         """One read: the highest ``messages.id`` and the reference paths a transcript row mentions by their ``<sha256>/<name>`` tail, raw or JSON-escaped."""
         ...

@@ -242,6 +242,13 @@ class SQLiteAdmissionRepository:
         with refused():
             return owner.api_compaction_candidates(self._store.holder())
 
+    def held_media(self, *, media_root: str) -> frozenset[str]:
+        try:
+            with refused():
+                return frozenset(media.held_media(self._store.holder(), media_root=media_root))
+        except (KeyError, TypeError) as exc:  # a stored media reference without a path
+            raise PermanentStoreError(f"admission media reference is corrupt: {exc!r}") from exc
+
     def history_mentions(self, references: Sequence[Mapping[str, Any]]) -> tuple[int, frozenset[str]]:
         with refused():
             watermark, mentioned = media.history_mentions(self._store.holder(), list(references))
