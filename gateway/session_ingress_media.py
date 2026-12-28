@@ -351,6 +351,8 @@ def capture_native_media(paths):
                     restore_native_media([reference])
                     os.utime(target)  # a fresh capture restarts the retention age (sweep_settled_media)
                 else:
+                    if not target.parent.exists():
+                        make_user_dir(native_inputs_store() / target.parent.name, mode=0o700, exist_ok=True)
                     os.replace(temporary, target)
             for directory in (target.parent, root, root.parent, root.parent.parent, root.parent.parent.parent):
                 fsync_directory(directory)
@@ -391,7 +393,13 @@ def _capture_file(path, limit, total, references, staged):
             raise AuthorityRefusal('invalid_params')
         reference = {'path': str(target), 'sha256': digest.hexdigest(), 'size': size}
         if target.exists() or target.is_symlink():
-            restore_native_media([reference])
+            try:
+                restore_native_media([reference])
+            except AuthorityRefusal:
+                # A concurrent cleanup may unlink target before capture acquires its lease; if it
+                # vanished, the publish loop under _lease_lock will write our staged bytes cleanly.
+                if target.exists() or target.is_symlink():
+                    raise
         references.append(reference)
 
 
@@ -560,8 +568,11 @@ def _unlink_unheld(references, held, identities, touched):
                         or _file_identity(path) in identities):
                     continue
                 path.unlink()
-            released += 1
-            path.parent.rmdir()
+                released += 1
+                try:
+                    path.parent.rmdir()
+                except OSError:
+                    pass
         except (OSError, ValueError):
             continue
     return released

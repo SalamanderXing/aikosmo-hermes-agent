@@ -195,7 +195,6 @@ async def test_refused_picture_cleanup_outside_lock_keeps_concurrent_capture_for
     media = accepted_row['payload']['api_turn_v1']['media']
     assert Path(restore_native_media(media)[0]).read_bytes() == shared_bytes
 
-
 def test_refused_turn_reusing_held_picture_skips_history_search_and_keeps_bytes(api, owner, monkeypatch):
     """A refused API turn reusing bytes another admission holds keeps them and skips history_mentions."""
     kept = admit_api_turn(
@@ -294,3 +293,310 @@ def test_two_turns_with_same_picture_keep_bytes_until_last_owner_deleted(api, ow
     _delete_chat(owner, 'chat-b')
     assert not path.exists()
     assert len(calls) >= 1, 'deleting the last holder must check history before unlinking'
+
+
+def test_inline_committed_and_refused_picture_turns_survive_cleanup_error(api, owner, monkeypatch, caplog):
+    """Inline run_steps must log and continue when post-admission cleanup raises, never turning a
+    committed admission into an error or masking a refusal."""
+    from persistence import PermanentStoreError
+
+    store = owner.persistence
+    monkeypatch.setattr(
+        store.admissions, 'held_media', lambda *, media_root: (_ for _ in ()).throw(PermanentStoreError('corrupt ref'))
+    )
+    _, _, row = admit_api_turn(
+        api, session_id='inline-ok', request_id='k1', user_message=_image(PNG + b'inline-ok'), conversation_history=[]
+    )
+    assert row['status'] == 'queued'
+    assert store.admissions.get(admission_id=row['admission_id']) is not None
+    assert Path(restore_native_media(row['payload']['api_turn_v1']['media'])[0]).read_bytes() == PNG + b'inline-ok'
+
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+        admit_api_turn(
+            api,
+            session_id='inline-ok',
+            request_id='k1',
+            user_message=_image(PNG + b'inline-conflict'),
+            conversation_history=[],
+        )
+    assert 'Post-admission cleanup failed' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_async_committed_picture_turn_survives_cleanup_error_and_runs(api, owner, monkeypatch, caplog):
+    """A cleanup failure (e.g. PermanentStoreError from held_media) after commit must still return
+    the admission so the caller observes and runs the turn."""
+    from gateway.session_api_turn import run_api_turn
+    from persistence import PermanentStoreError
+
+    store = owner.persistence
+    monkeypatch.setattr(
+        store.admissions, 'held_media', lambda *, media_root: (_ for _ in ()).throw(PermanentStoreError('corrupt ref'))
+    )
+
+    async def handle(event):
+        from gateway.session_results import execution_result
+
+        execution_result.get()['result'] = {'final_response': 'saw image', 'messages': []}
+        return 'saw image'
+
+    owner.runner._handle_message = handle
+    result, _usage = await asyncio.wait_for(
+        run_api_turn(
+            api,
+            session_id='async-ok',
+            request_id='async-k1',
+            user_message=_image(PNG + b'async-ok'),
+            conversation_history=[],
+        ),
+        timeout=5.0,
+    )
+    assert result['final_response'] == 'saw image'
+    assert 'Post-admission cleanup failed' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_still_schedules_committed_picture_turn_when_cleanup_raises(api, owner, monkeypatch):
+    """If the caller cancels while commit is in flight and post-admission cleanup then raises,
+    the orphaned callback must still schedule the committed turn."""
+    from gateway.session_runtime_workers import mutation_tasks
+    from persistence import PermanentStoreError
+
+    store = owner.persistence
+    real_admit = store.admissions.admit
+    in_admit, allow_admit = threading.Event(), threading.Event()
+    scheduled = []
+
+    def parked_admit(*args, **kwargs):
+        in_admit.set()
+        assert allow_admit.wait(10)
+        return real_admit(*args, **kwargs)
+
+    monkeypatch.setattr(store.admissions, 'admit', parked_admit)
+    monkeypatch.setattr(
+        store.admissions, 'held_media', lambda *, media_root: (_ for _ in ()).throw(PermanentStoreError('corrupt ref'))
+    )
+    monkeypatch.setattr(owner, '_schedule', lambda ref: scheduled.append(ref.session_id))
+
+    caller = asyncio.create_task(
+        admit_api_turn_async(
+            api,
+            session_id='orphan-pic',
+            request_id='orphan-k1',
+            user_message=_image(PNG + b'orphan-ok'),
+            conversation_history=[],
+        )
+    )
+    try:
+        await async_wait_until(in_admit.is_set, timeout=5, what='admit in flight')
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+    finally:
+        allow_admit.set()
+
+    await async_wait_until(lambda: not mutation_tasks(owner), timeout=5, what='orphaned drive completion')
+    assert scheduled == ['orphan-pic']
+
+
+@pytest.mark.asyncio
+async def test_cancelled_drive_keeps_refused_cleanup_tracked_and_preserves_refusal(api, owner, monkeypatch):
+    """Cancelling the tracked drive while post-refusal cleanup is running must keep the cleanup
+    thread counted as owner work until it returns and must not replace the refusal."""
+    from gateway.session_runtime_workers import join_authority_work, mutation_tasks
+
+    admit_api_turn(
+        api, session_id='chat', request_id='dup-key', user_message=_image(PNG + b'seed'), conversation_history=[]
+    )
+    store = owner.persistence
+    real_history = store.admissions.history_mentions
+    entered, release_scan = threading.Event(), threading.Event()
+
+    def blocked_history(references):
+        entered.set()
+        assert release_scan.wait(10)
+        return real_history(references)
+
+    monkeypatch.setattr(store.admissions, 'history_mentions', blocked_history)
+    refused_task = asyncio.create_task(
+        admit_api_turn_async(
+            api,
+            session_id='chat',
+            request_id='dup-key',
+            user_message=_image(PNG + b'cancel-during-refusal'),
+            conversation_history=[],
+        )
+    )
+    try:
+        await async_wait_until(entered.is_set, timeout=5, what='refused cleanup thread')
+        for tracked in list(mutation_tasks(owner)):
+            tracked.cancel()
+        await asyncio.sleep(0.05)
+        # Cleanup thread is still running, so ownership/shutdown must still count it.
+        assert mutation_tasks(owner), 'cleanup thread stopped being tracked after drive cancellation'
+        with pytest.raises(TimeoutError):
+            await join_authority_work(owner, 0.1)
+        # The caller must still see the refusal, never CancelledError from cleanup cancellation.
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await asyncio.wait_for(refused_task, timeout=2.0)
+    finally:
+        release_scan.set()
+        await asyncio.gather(refused_task, return_exceptions=True)
+
+    await join_authority_work(owner, 5.0)
+    assert mutation_tasks(owner) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_drive_keeps_accepted_cleanup_tracked_until_thread_exits(api, owner, monkeypatch):
+    """Cancelling the tracked drive while post-commit cleanup is running keeps the cleanup worker
+    thread counted until the thread exits."""
+    from gateway.session_runtime_workers import join_authority_work, mutation_tasks
+
+    store = owner.persistence
+    real_held = store.admissions.held_media
+    entered, release_held = threading.Event(), threading.Event()
+
+    def blocked_held(*, media_root):
+        entered.set()
+        assert release_held.wait(10)
+        return real_held(media_root=media_root)
+
+    monkeypatch.setattr(store.admissions, 'held_media', blocked_held)
+    pic_task = asyncio.create_task(
+        admit_api_turn_async(
+            api,
+            session_id='cancel-ok',
+            request_id='cancel-ok-1',
+            user_message=_image(PNG + b'cancel-ok'),
+            conversation_history=[],
+        )
+    )
+    try:
+        await async_wait_until(entered.is_set, timeout=5, what='accepted cleanup thread')
+        for tracked in list(mutation_tasks(owner)):
+            tracked.cancel()
+        await asyncio.sleep(0.05)
+        assert mutation_tasks(owner), 'accepted cleanup thread stopped being tracked after cancellation'
+        with pytest.raises(TimeoutError):
+            await join_authority_work(owner, 0.1)
+    finally:
+        release_held.set()
+        await asyncio.gather(pic_task, return_exceptions=True)
+
+    await join_authority_work(owner, 5.0)
+    assert mutation_tasks(owner) == []
+
+
+def test_capture_same_bytes_survives_concurrent_unlink_before_lease(api, owner, monkeypatch):
+    """If a concurrent cleanup unlinks the existing content-addressed file (and removes its digest
+    dir) between _capture_file seeing target.exists() and acquiring _lease_lock, commit_api_images
+    must republish the bytes rather than raising storage_unavailable; a genuinely corrupt existing
+    file still fails."""
+    import gateway.session_ingress_media as media_mod
+    from gateway.session_api_media import commit_api_images
+    from gateway.session_ingress_media import capture_lease
+
+    payload = PNG + b'raced-unlink-before-lease'
+    with capture_lease():
+        first = commit_api_images(_image(payload))
+    target = Path(first[0]['path'])
+    assert target.exists()
+
+    real_restore = media_mod.restore_native_media
+    unlinked = []
+
+    def unlink_on_first_verify(references):
+        if not unlinked and Path(references[0]['path']) == target:
+            unlinked.append(True)
+            target.unlink()
+            target.parent.rmdir()
+        return real_restore(references)
+
+    monkeypatch.setattr(media_mod, 'restore_native_media', unlink_on_first_verify)
+    with capture_lease():
+        second = commit_api_images(_image(payload))
+    assert unlinked == [True]
+    assert second == first
+    assert target.read_bytes() == payload
+
+    # A genuinely corrupt file that remains on disk must still be rejected.
+    monkeypatch.setattr(media_mod, 'restore_native_media', real_restore)
+    target.write_bytes(b'corrupted-bytes')
+    with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+        with capture_lease():
+            commit_api_images(_image(payload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['committed-touched', 'uncommitted-lease'])
+async def test_refused_picture_cleanup_after_unheld_snapshot_respects_lease_and_touched(
+    api, owner, monkeypatch, mode
+):
+    """When a second API capture for the same bytes starts AFTER unheld_media has already read its
+    held set (so the path is absent from found.held) and BEFORE _unlink_unheld runs, the lease and
+    touched checks in _unlink_unheld must keep the second turn's bytes intact."""
+    admit_api_turn(
+        api, session_id='chat', request_id='dup-key', user_message=_image(PNG + b'seed'), conversation_history=[]
+    )
+    shared_bytes = PNG + f'after-snapshot-{mode}'.encode()
+    store = owner.persistence
+    real_unheld = store.admissions.unheld_media
+    real_admit = store.admissions.admit
+    loop = asyncio.get_running_loop()
+    triggered = []
+    accepted_future = []
+    in_admit, allow_admit = threading.Event(), threading.Event()
+
+    def parked_admit(*args, **kwargs):
+        if mode == 'uncommitted-lease' and kwargs.get('request_id') == 'winner-1':
+            in_admit.set()
+            assert allow_admit.wait(10)
+        return real_admit(*args, **kwargs)
+
+    def unheld_then_start_second_capture(references, **kwargs):
+        found = real_unheld(references, **kwargs)
+        if not triggered:
+            triggered.append(True)
+            # Confirm the path really is unheld in the snapshot (otherwise the test wouldn't
+            # exercise _leases / touched in _unlink_unheld).
+            assert found.candidates and all(ref['path'] not in found.held for ref in found.candidates)
+            fut = asyncio.run_coroutine_threadsafe(
+                admit_api_turn_async(
+                    api,
+                    session_id='winner-chat',
+                    request_id='winner-1',
+                    user_message=_image(shared_bytes),
+                    conversation_history=[],
+                ),
+                loop,
+            )
+            accepted_future.append(fut)
+            if mode == 'committed-touched':
+                fut.result(10)  # committed + lease dropped before _unlink_unheld -> only `touched` guards it
+            else:
+                assert in_admit.wait(10), 'second capture did not reach admit while holding its lease'
+        return found
+
+    monkeypatch.setattr(store.admissions, 'admit', parked_admit)
+    monkeypatch.setattr(store.admissions, 'unheld_media', unheld_then_start_second_capture)
+
+    try:
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await asyncio.wait_for(
+                admit_api_turn_async(
+                    api,
+                    session_id='chat',
+                    request_id='dup-key',
+                    user_message=_image(shared_bytes),
+                    conversation_history=[],
+                ),
+                timeout=10.0,
+            )
+    finally:
+        allow_admit.set()
+
+    assert triggered == [True] and len(accepted_future) == 1
+    _, _, accepted_row = await asyncio.to_thread(accepted_future[0].result, 10)
+    media = accepted_row['payload']['api_turn_v1']['media']
+    assert Path(restore_native_media(media)[0]).read_bytes() == shared_bytes

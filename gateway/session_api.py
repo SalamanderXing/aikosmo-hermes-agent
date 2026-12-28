@@ -125,9 +125,15 @@ def run_steps(steps):
             write = steps.throw(error) if error is not None else steps.send(result)
         except StopIteration as done:
             return done.value
-        fn = write.fn if isinstance(write, _AfterAdmissionLock) else write
+        if isinstance(write, _AfterAdmissionLock):
+            try:
+                write.fn()
+            except Exception:  # health: allow BLE001 -- cleanup failure must not replace the admission result or refusal
+                logging.getLogger(__name__).exception('Post-admission cleanup failed')
+            result, error = None, None
+            continue
         try:
-            result, error = fn(), None
+            result, error = write(), None
         except Exception as exc:  # health: allow BLE001 -- not swallowed: thrown back into the steps, which re-raise it
             result, error = None, exc
 
@@ -135,11 +141,12 @@ def run_steps(steps):
 async def run_steps_off_loop(authority, steps, *, orphaned=None):
     """Drive a write-step generator on the owner loop, each yielded SQLite write in a worker thread
     in admission order (``tracked_write(ordered=True)``): a held writer must not freeze every session.
-    Steps wrapped in ``after_admission_lock`` run in a worker thread after ``_api_admissions`` is
-    released and outside ``_ordered_writes``, still tracked as owner work.
+    Steps wrapped in ``after_admission_lock`` run via ``track_worker_thread`` after ``_api_admissions``
+    is released and outside ``_ordered_writes``, so cleanup stays counted until its thread returns
+    and its failure never replaces a committed admission or refusal.
     The whole drive is one tracked, shielded task, so a cancelled caller cannot separate a commit
     from the steps after it; ``orphaned(result)`` then runs when the drive completes."""
-    from gateway.session_runtime_workers import track_mutation, tracked_write
+    from gateway.session_runtime_workers import track_mutation, track_worker_thread, tracked_write
 
     async def drive(deferred):
         result = error = None
@@ -157,6 +164,17 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
             except Exception as exc:  # health: allow BLE001 -- not swallowed: thrown back into the steps, which re-raise it
                 result, error = None, exc
 
+    async def run_deferred(deferred, *, suppress_cancel=False):
+        for step in deferred:
+            worker = track_worker_thread(authority, step)
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                if not suppress_cancel and asyncio.current_task().cancelling():
+                    raise
+            except Exception:  # health: allow BLE001 -- cleanup failure must not replace the admission result or refusal
+                logging.getLogger(__name__).exception('Post-admission cleanup failed')
+
     async def serialized():
         # One API admission drive at a time per authority: its lookups, binding and admission stay
         # one step relative to every other API door, as they were when admission ran on the loop.
@@ -168,14 +186,9 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
             async with lock:
                 value = await drive(deferred)
         except BaseException:
-            for step in deferred:
-                try:
-                    await asyncio.to_thread(step)
-                except Exception:  # health: allow BLE001 -- cleanup failure must not replace the admission refusal
-                    logging.getLogger(__name__).exception('Post-refusal API admission cleanup failed')
+            await run_deferred(deferred, suppress_cancel=True)
             raise
-        for step in deferred:
-            await asyncio.to_thread(step)
+        await run_deferred(deferred)
         return value
     task = track_mutation(authority, serialized())
     try:
