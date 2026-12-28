@@ -48,10 +48,12 @@ def test_held_paths_follow_status(backend, scope_a):
     _admit(store, epoch, "r1", {"attachments_v1": {"media": [attachment]}, "api_turn_v1": {"media": [api]}})
     _admit(store, epoch, "r2", {"native_text_v1": {"media": [native]}})
     # CONTRACT: live rows hold their attachment and native media; API media is held in every status.
+    assert store.admissions.held_media(media_root=ROOT) == frozenset({attachment["path"], native["path"], api["path"]})
     unheld = _unheld(store, [attachment, native, api, _ref("free.png")])
     assert unheld.held == frozenset({attachment["path"], native["path"], api["path"]})
     assert [c["path"] for c in unheld.candidates] == [_ref("free.png")["path"]]
     _settle_next(store, epoch)
+    assert store.admissions.held_media(media_root=ROOT) == frozenset({native["path"], api["path"]})
     unheld = _unheld(store, [attachment, native, api])
     assert unheld.held == frozenset({native["path"], api["path"]})
     assert unheld.candidates == (attachment,)
@@ -64,10 +66,12 @@ def test_live_hosted_prompts_hold_their_documents_under_the_media_root(backend, 
     outside = {"path": f"/elsewhere/{'c' * 64}/x.pdf", "sha256": "c" * 64}
     text = f"see\n[Shared attachment] file: {document['path']}\n\n[Shared attachment] file: {outside['path']}\n"
     store.admissions.admit(epoch=epoch, principal_id="p", session_id=SESSION, request_id="hosted:room:1", payload={"text": text})
+    assert store.admissions.held_media(media_root=ROOT) == frozenset({document["path"]})
     assert _unheld(store, [document, outside]).held == frozenset({document["path"]})
     # CONTRACT: the same text on a non-hosted request id holds nothing.
     store.admissions.admit(epoch=epoch, principal_id="p", session_id=SESSION, request_id="plain", payload={"text": text})
     _settle_next(store, epoch)
+    assert store.admissions.held_media(media_root=ROOT) == frozenset()
     assert _unheld(store, [document]).held == frozenset()
 
 
@@ -113,6 +117,8 @@ def test_corrupt_media_reference_is_a_permanent_store_error(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)
     _admit(store, epoch, "r1", {"attachments_v1": {"media": [{"sha256": DIGEST}]}})
+    with pytest.raises(PermanentStoreError):
+        store.admissions.held_media(media_root=ROOT)
     with pytest.raises(PermanentStoreError):
         _unheld(store, [_ref("x.png")])
 
