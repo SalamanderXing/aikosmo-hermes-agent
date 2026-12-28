@@ -59,9 +59,17 @@ def delete_session(store, session_id, sessions_dir) -> bool:
     True when a row was removed."""
     from gateway.session_ingress_media import native_inputs_root
     from session_retention import after_sessions_removed
-    removed = store.sessions.delete(session_id, refuse_guarded=True, media_root=str(native_inputs_root()))
+    # Kosmi: this is the backend's erase (GDPR); a rotated compression chain goes whole, as the dashboard's delete.
+    removed = store.sessions.delete(session_id, refuse_guarded=True, include_compression_chain=True,
+                                    media_root=str(native_inputs_root()))
     after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
                            sessions_dir=sessions_dir)
+    # Kosmi: an erase also removes the documents staged for each removed session (images go with the
+    # retired-media pass the caller runs).
+    import shutil
+    from gateway.platforms.api_server import session_attachment_directory
+    for removed_id in removed:
+        shutil.rmtree(session_attachment_directory(str(removed_id)), ignore_errors=True)
     return bool(removed)
 
 
