@@ -164,16 +164,22 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
             except Exception as exc:  # health: allow BLE001 -- not swallowed: thrown back into the steps, which re-raise it
                 result, error = None, exc
 
+    def _logged_cleanup(step):
+        def run():
+            try:
+                step()
+            except Exception:  # health: allow BLE001 -- cleanup failure must not surface as an unhandled task error
+                logging.getLogger(__name__).exception('Post-admission cleanup failed')
+        return run
+
     async def run_deferred(deferred, *, suppress_cancel=False):
         for step in deferred:
-            worker = track_worker_thread(authority, step)
+            worker = track_worker_thread(authority, _logged_cleanup(step))
             try:
                 await asyncio.shield(worker)
             except asyncio.CancelledError:
                 if not suppress_cancel and asyncio.current_task().cancelling():
                     raise
-            except Exception:  # health: allow BLE001 -- cleanup failure must not replace the admission result or refusal
-                logging.getLogger(__name__).exception('Post-admission cleanup failed')
 
     async def serialized():
         # One API admission drive at a time per authority: its lookups, binding and admission stay
@@ -188,7 +194,10 @@ async def run_steps_off_loop(authority, steps, *, orphaned=None):
         except BaseException:
             await run_deferred(deferred, suppress_cancel=True)
             raise
-        await run_deferred(deferred)
+        # The admission is committed: launch cleanup as its own tracked background worker and
+        # return immediately so the caller registers its observer and schedules the drain at once.
+        for step in deferred:
+            track_worker_thread(authority, _logged_cleanup(step))
         return value
     task = track_mutation(authority, serialized())
     try:

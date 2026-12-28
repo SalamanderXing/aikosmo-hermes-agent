@@ -327,6 +327,7 @@ async def test_async_committed_picture_turn_survives_cleanup_error_and_runs(api,
     """A cleanup failure (e.g. PermanentStoreError from held_media) after commit must still return
     the admission so the caller observes and runs the turn."""
     from gateway.session_api_turn import run_api_turn
+    from gateway.session_runtime_workers import join_authority_work
     from persistence import PermanentStoreError
 
     store = owner.persistence
@@ -352,6 +353,7 @@ async def test_async_committed_picture_turn_survives_cleanup_error_and_runs(api,
         timeout=5.0,
     )
     assert result['final_response'] == 'saw image'
+    await join_authority_work(owner, 5.0)
     assert 'Post-admission cleanup failed' in caplog.text
 
 
@@ -431,14 +433,13 @@ async def test_cancelled_drive_keeps_refused_cleanup_tracked_and_preserves_refus
         await async_wait_until(entered.is_set, timeout=5, what='refused cleanup thread')
         for tracked in list(mutation_tasks(owner)):
             tracked.cancel()
-        await asyncio.sleep(0.05)
+        # The caller must still see the refusal, never CancelledError from cleanup cancellation.
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            await asyncio.wait_for(refused_task, timeout=2.0)
         # Cleanup thread is still running, so ownership/shutdown must still count it.
         assert mutation_tasks(owner), 'cleanup thread stopped being tracked after drive cancellation'
         with pytest.raises(TimeoutError):
             await join_authority_work(owner, 0.1)
-        # The caller must still see the refusal, never CancelledError from cleanup cancellation.
-        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
-            await asyncio.wait_for(refused_task, timeout=2.0)
     finally:
         release_scan.set()
         await asyncio.gather(refused_task, return_exceptions=True)
@@ -448,9 +449,11 @@ async def test_cancelled_drive_keeps_refused_cleanup_tracked_and_preserves_refus
 
 
 @pytest.mark.asyncio
-async def test_cancelled_drive_keeps_accepted_cleanup_tracked_until_thread_exits(api, owner, monkeypatch):
-    """Cancelling the tracked drive while post-commit cleanup is running keeps the cleanup worker
-    thread counted until the thread exits."""
+async def test_cancelled_drive_after_commit_still_runs_turn_and_tracks_cleanup(api, owner, monkeypatch):
+    """Once a picture turn commits, cleanup runs as separate background tracked work: cancelling
+    tracked tasks while cleanup is blocked keeps the cleanup thread counted until it exits AND the
+    committed turn still runs (never stranded queued)."""
+    from gateway.session_api_turn import run_api_turn
     from gateway.session_runtime_workers import join_authority_work, mutation_tasks
 
     store = owner.persistence
@@ -462,9 +465,19 @@ async def test_cancelled_drive_keeps_accepted_cleanup_tracked_until_thread_exits
         assert release_held.wait(10)
         return real_held(media_root=media_root)
 
+    async def handle(event):
+        from gateway.session_results import execution_result
+
+        execution_result.get()['result'] = {'final_response': 'ran after cancel', 'messages': []}
+        return 'ran after cancel'
+
+    owner.runner._handle_message = handle
     monkeypatch.setattr(store.admissions, 'held_media', blocked_held)
-    pic_task = asyncio.create_task(
-        admit_api_turn_async(
+    real_schedule = owner._schedule
+    deferred_schedules = []
+    monkeypatch.setattr(owner, '_schedule', deferred_schedules.append)
+    turn_task = asyncio.create_task(
+        run_api_turn(
             api,
             session_id='cancel-ok',
             request_id='cancel-ok-1',
@@ -476,16 +489,89 @@ async def test_cancelled_drive_keeps_accepted_cleanup_tracked_until_thread_exits
         await async_wait_until(entered.is_set, timeout=5, what='accepted cleanup thread')
         for tracked in list(mutation_tasks(owner)):
             tracked.cancel()
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0)
+        assert deferred_schedules, 'committed turn was never scheduled after cleanup started'
+        monkeypatch.setattr(owner, '_schedule', real_schedule)
+        for ref in deferred_schedules:
+            real_schedule(ref)
+        result, _usage = await asyncio.wait_for(turn_task, timeout=5.0)
+        assert result['final_response'] == 'ran after cancel'
+        rows = store.admissions.list(session_id='cancel-ok', pending_only=False)
+        assert len(rows) == 1 and rows[0].status == 'terminal'
         assert mutation_tasks(owner), 'accepted cleanup thread stopped being tracked after cancellation'
         with pytest.raises(TimeoutError):
             await join_authority_work(owner, 0.1)
     finally:
         release_held.set()
-        await asyncio.gather(pic_task, return_exceptions=True)
+        await asyncio.gather(turn_task, return_exceptions=True)
 
     await join_authority_work(owner, 5.0)
     assert mutation_tasks(owner) == []
+
+
+@pytest.mark.asyncio
+async def test_blocked_cleanup_does_not_delay_admission_or_drop_first_stream_delta(api, owner, monkeypatch):
+    """A blocked post-commit cleanup must not delay returning the admission; the picture turn
+    attaches its stream observer before a following text turn in the same session can trigger the
+    drain, so the observer receives the very first delta."""
+    from gateway.session_api_turn import run_api_turn
+    from gateway.session_runtime_workers import join_authority_work
+
+    store = owner.persistence
+    real_held = store.admissions.held_media
+    entered, release_held = threading.Event(), threading.Event()
+
+    def blocked_held(*, media_root):
+        entered.set()
+        assert release_held.wait(10)
+        return real_held(media_root=media_root)
+
+    async def handle(event):
+        from gateway.session_results import execution_result
+
+        gen = owner.executing['same-chat']
+        owner.publish_execution('same-chat', gen, 'message.delta', {'text': 'first-'})
+        owner.publish_execution('same-chat', gen, 'message.delta', {'text': 'second'})
+        execution_result.get()['result'] = {'final_response': 'first-second', 'messages': []}
+        return 'first-second'
+
+    owner.runner._handle_message = handle
+    monkeypatch.setattr(store.admissions, 'held_media', blocked_held)
+
+    pic_deltas = []
+    pic_turn = asyncio.create_task(
+        run_api_turn(
+            api,
+            session_id='same-chat',
+            request_id='pic-stream',
+            user_message=_image(PNG + b'stream-first-delta'),
+            conversation_history=[],
+            stream_delta_callback=pic_deltas.append,
+        )
+    )
+    txt_turn = None
+    try:
+        await async_wait_until(entered.is_set, timeout=5, what='picture post-commit cleanup started')
+        # A second text turn in the same session arrives while cleanup is still blocked.
+        txt_turn = asyncio.create_task(
+            run_api_turn(
+                api,
+                session_id='same-chat',
+                request_id='txt-after-pic',
+                user_message='follow up',
+                conversation_history=[],
+            )
+        )
+        (pic_res, _), (txt_res, _) = await asyncio.wait_for(asyncio.gather(pic_turn, txt_turn), timeout=5.0)
+        assert pic_res['final_response'] == 'first-second'
+        assert txt_res['final_response'] == 'first-second'
+        assert pic_deltas == ['first-', 'second'], f'lost stream delta while waiting on cleanup: {pic_deltas}'
+    finally:
+        release_held.set()
+        pending = [pic_turn, *([txt_turn] if txt_turn is not None else [])]
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    await join_authority_work(owner, 5.0)
 
 
 def test_capture_same_bytes_survives_concurrent_unlink_before_lease(api, owner, monkeypatch):
@@ -526,6 +612,58 @@ def test_capture_same_bytes_survives_concurrent_unlink_before_lease(api, owner, 
     with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
         with capture_lease():
             commit_api_images(_image(payload))
+
+
+def test_commit_api_images_survives_digest_dir_rmdir_during_mkdir_eexist(api, owner, monkeypatch):
+    """Digest-directory creation in capture_native_media must happen only inside _lease_lock so a
+    concurrent cleanup cannot rmdir the directory between os.mkdir's EEXIST and Path.mkdir's
+    is_dir check."""
+    import os
+
+    import gateway.session_ingress_media as media_mod
+    from gateway.session_api_media import commit_api_images
+    from gateway.session_ingress_media import capture_lease
+
+    payload = PNG + b'raced-mkdir-eexist'
+    with capture_lease():
+        first = commit_api_images(_image(payload))
+    target = Path(first[0]['path'])
+    digest_dir = target.parent
+    assert target.exists() and digest_dir.is_dir()
+
+    real_mkdir = Path.mkdir
+    raced = []
+
+    def racing_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        if self.resolve() == digest_dir and not raced:
+            raced.append(True)
+            try:
+                os.mkdir(self, mode)
+            except FileExistsError:
+                # Simulate a concurrent _unlink_unheld acquiring _lease_lock between EEXIST and
+                # Path.mkdir's is_dir() check.
+                def cleanup_if_unlocked():
+                    if media_mod._lease_lock.acquire(blocking=False):
+                        try:
+                            target.unlink(missing_ok=True)
+                            digest_dir.rmdir()
+                        finally:
+                            media_mod._lease_lock.release()
+
+                worker = threading.Thread(target=cleanup_if_unlocked)
+                worker.start()
+                worker.join(timeout=5)
+                if not exist_ok or not self.is_dir():
+                    raise
+            return
+        return real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+
+    monkeypatch.setattr(Path, 'mkdir', racing_mkdir)
+    with capture_lease():
+        second = commit_api_images(_image(payload))
+    assert raced == [True]
+    assert second == first
+    assert target.read_bytes() == payload
 
 
 @pytest.mark.asyncio

@@ -338,10 +338,10 @@ def capture_native_media(paths):
         for temporary, reference in zip(staged, references):
             target = Path(reference['path'])
             root = target.parent.parent
-            if target.parent.resolve() != target.parent:
-                raise AuthorityRefusal('invalid_params')
-            make_user_dir(native_inputs_store() / target.parent.name, mode=0o700, exist_ok=True)
             with _lease_lock:
+                if target.parent.resolve() != target.parent:
+                    raise AuthorityRefusal('invalid_params')
+                make_user_dir(native_inputs_store() / target.parent.name, mode=0o700, exist_ok=True)
                 scope = _lease_scope.get()
                 if scope is not None:
                     scope.append(str(target))
@@ -351,8 +351,6 @@ def capture_native_media(paths):
                     restore_native_media([reference])
                     os.utime(target)  # a fresh capture restarts the retention age (sweep_settled_media)
                 else:
-                    if not target.parent.exists():
-                        make_user_dir(native_inputs_store() / target.parent.name, mode=0o700, exist_ok=True)
                     os.replace(temporary, target)
             for directory in (target.parent, root, root.parent, root.parent.parent, root.parent.parent.parent):
                 fsync_directory(directory)
