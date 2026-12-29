@@ -200,6 +200,47 @@ def test_attachment_reader_shows_scanned_pages_and_names_the_reason_it_cannot_re
         kosmo_cli_access_token.reset(token)
 
 
+def test_attachment_reader_shows_the_pages_of_a_readable_pdf_on_request(tmp_path, monkeypatch):
+    from tools.kosmo_cloud_tool import cloud_read_attachment
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    path, outside = tmp_path / "uploads" / "text.pdf", tmp_path / "staff.pdf"
+    path.parent.mkdir()
+    path.write_bytes(_pdf(["text"] * 7))
+    outside.write_bytes(_pdf(["text"]))
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(path.parent))
+    try:
+        assert "Breakfast line 3" in json.loads(cloud_read_attachment({"path": str(path)}))["content"]
+        pages = cloud_read_attachment({"path": str(path), "page": 6})
+        assert [part["type"] for part in pages["content"]] == ["text", "image_url", "image_url"]
+        assert "pages 6 to 7 of 7" in pages["content"][0]["text"] and "scanned" not in pages["content"][0]["text"]
+        # Without image input the text is still there to read: never "could not be read" for the whole file.
+        assert "without page" in json.loads(pages["text_summary"])["error"]
+        assert "not an attachment" in json.loads(cloud_read_attachment({"path": str(outside), "page": 1}))["error"]
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
+
+
+def test_attachment_reader_does_not_queue_behind_another_render(tmp_path, monkeypatch):
+    import time
+    from tools import kosmo_cloud_tool
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    (tmp_path / "scan.pdf").write_bytes(_pdf(["scan"]))
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(tmp_path))
+    try:
+        with kosmo_cloud_tool._pdf_render_slot:
+            started = time.monotonic()
+            result = json.loads(kosmo_cloud_tool.cloud_read_attachment({"path": str(tmp_path / "scan.pdf")}))
+            assert time.monotonic() - started < 10
+        assert "again in a minute" in result["error"]
+        assert kosmo_cloud_tool.cloud_read_attachment({"path": str(tmp_path / "scan.pdf")})["_multimodal"] is True
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
+
+
 def test_attachment_reader_reaches_the_end_of_a_long_paragraph(tmp_path, monkeypatch):
     from tests.tools.test_read_extract import _write_docx
     from tools.kosmo_cloud_tool import cloud_read_attachment

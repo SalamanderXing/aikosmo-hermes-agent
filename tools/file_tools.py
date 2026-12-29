@@ -469,7 +469,7 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
             if kosmo_attachment_root.get():
                 # AI Kosmo: a paragraph is one line, and customer Kosmi has no other tool to reach what the
                 # per-line cap cuts off: wrap it like an archive.
-                wrap_width = max(1, get_max_line_length())
+                wrap_width = max(1, min(get_max_line_length(), _get_max_read_chars() - _ARCHIVE_GUTTER_CHARS))
                 extracted_text, wrapped = pageable_archive_text(extracted_text, str(_resolved), wrap_width)
     except (ExtractionError, ValueError, base64.binascii.Error) as exc:
         logger.debug("document extraction failed for %s", path, exc_info=True)

@@ -90,6 +90,8 @@ registry.register(
 _PDF_RENDER_TIMEOUT_SECONDS = 60
 # Each render may use up to kosmo_pdf_pages.MEMORY_LIMIT_BYTES beside the gateway: one at a time.
 _pdf_render_slot = threading.Lock()
+# A waiting turn occupies one of the gateway's concurrent runs, so it gives up soon; a render takes about a second.
+_PDF_RENDER_SLOT_WAIT_SECONDS = 3
 _PROTECTED = ("This file is protected with a password, so it cannot be opened. Tell the customer that, and ask for a "
               "copy without a password.")
 _DAMAGED = ("This file is damaged or incomplete, so it cannot be opened. Tell the customer that, and ask them to export "
@@ -97,15 +99,17 @@ _DAMAGED = ("This file is damaged or incomplete, so it cannot be opened. Tell th
 
 _UNREADABLE_SCAN = ("This PDF contains scanned pages (pictures without text) and could NOT be read. Tell the customer that, "
                     "and ask for the original document with selectable text or for the text itself.")
+_PAGES_NOT_SHOWN = ("The pages of this PDF could NOT be shown as images. Read its text by calling again without page. What is "
+                    "missing there was not read: tell the customer that, and ask for that part as selectable text.")
 
 
-def _scanned_pdf_pages(path: Path, first_page: int):
-    """The pages of a PDF whose text cannot be extracted (scanned pages), as images for the model.
+def _pdf_pages(path: Path, first_page: int, not_shown: str):
+    """Pages of a PDF as images for the model: because it asked for them, or because the text cannot be extracted.
 
     One scanned page makes the extractor refuse the whole document, so every page in range is shown, not
-    only the scanned ones. Returns the multimodal tool result, or the error to report. ``text_summary`` is
-    what a model without image input gets instead: it must say that the pages were NOT read."""
-    if not _pdf_render_slot.acquire(timeout=_PDF_RENDER_TIMEOUT_SECONDS):
+    only the scanned ones. Returns the multimodal tool result, or the error to report. ``not_shown`` is the
+    error when there are no images, also for a model without image input: it must say what was NOT read."""
+    if not _pdf_render_slot.acquire(timeout=_PDF_RENDER_SLOT_WAIT_SECONDS):
         return json.dumps({"error": "Other documents are being read right now. Try this one again in a minute."})
     try:
         completed = subprocess.run(
@@ -115,7 +119,7 @@ def _scanned_pdf_pages(path: Path, first_page: int):
         result = json.loads(completed.stdout)
     except (subprocess.SubprocessError, ValueError) as error:
         logger.warning("Customer PDF pages could not be rendered: %s", type(error).__name__)
-        return json.dumps({"error": _UNREADABLE_SCAN})
+        return json.dumps({"error": not_shown})
     finally:
         _pdf_render_slot.release()
     if "error" in result:
@@ -125,7 +129,7 @@ def _scanned_pdf_pages(path: Path, first_page: int):
     if first > total:
         return json.dumps({"error": f"This document has {total} pages."})
     shown = f"page {first}" if first == last else f"pages {first} to {last}"
-    note = f"This PDF contains scanned pages without text. Below: {shown} of {total}, as images. Read them there."
+    note = f"Below: {shown} of {total} of this PDF, as images. Read them there."
     if last < total:
         note += f" The rest is NOT shown yet: call again with page={last + 1}."
     # Hermes may resend this without its images when a route turns out not to take them.
@@ -135,7 +139,7 @@ def _scanned_pdf_pages(path: Path, first_page: int):
     return {
         "_multimodal": True,
         "content": [{"type": "text", "text": note}, *images],
-        "text_summary": json.dumps({"error": _UNREADABLE_SCAN}),
+        "text_summary": json.dumps({"error": not_shown}),
     }
 
 
@@ -153,14 +157,17 @@ def cloud_read_attachment(args, **kwargs):
         resolved = candidate.resolve()
         if candidate.is_symlink() or resolved.parent != Path(root).resolve() or not resolved.is_file():
             return json.dumps({"error": "This file is not an attachment in this conversation."})
+        is_pdf = resolved.suffix.lower() == ".pdf"
+        if is_pdf and "page" in args:
+            return _pdf_pages(resolved, page, _PAGES_NOT_SHOWN)
         from tools.file_tools import read_file_tool
         result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
         if "error" in result:
             # The extractor's reason names its exception type; the file name and content stay out of the log.
             reason = re.search(r"\b(\w+Error): ", result["error"])
             logger.warning("Customer attachment extraction failed: %s", reason.group(1) if reason else "unknown")
-            if resolved.suffix.lower() == ".pdf":
-                return _scanned_pdf_pages(resolved, page)
+            if is_pdf:
+                return _pdf_pages(resolved, 1, _UNREADABLE_SCAN)
             if reason and reason.group(1) == "EncryptedError":
                 return json.dumps({"error": _PROTECTED})
             if reason and reason.group(1) == "MalformedError":
@@ -177,13 +184,13 @@ registry.register(
     toolset="kosmo-cloud-customer",
     schema={
         "name": "cloud_read_attachment",
-        "description": "Read a document uploaded in this conversation. Use the path from its attached-file reference. Supports text, PDF and Office documents; images are visible directly. Only this conversation's uploads can be read. Never changes files. Follow pagination hints for large documents. A PDF with scanned pages comes back as page images, a few pages per call.",
+        "description": "Read a document uploaded in this conversation. Use the path from its attached-file reference. Supports text, PDF and Office documents; images are visible directly. Only this conversation's uploads can be read. Never changes files. Follow pagination hints for large documents. A PDF comes back as text; one with scanned pages comes back as page images, a few pages per call. When the text of a PDF has gaps or a warning that pages have no text, call again with page to see those pages as images: that is the only way here, other tools such a warning names are not available.",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path from the uploaded document's @file reference."},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to read, starting at 1."},
-                "page": {"type": "integer", "minimum": 1, "description": "Scanned PDFs only: first page to show, starting at 1."},
+                "page": {"type": "integer", "minimum": 1, "description": "PDF only: show pages as images instead of text, from this page on, starting at 1. Leave it out to read the text."},
             },
             "required": ["path"],
             "additionalProperties": False,
