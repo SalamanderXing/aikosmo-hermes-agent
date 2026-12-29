@@ -318,6 +318,30 @@ def test_the_model_receives_a_long_document_completely(tmp_path, monkeypatch, na
         kosmo_cli_access_token.reset(token)
 
 
+def test_attachment_reader_gives_a_text_file_again(tmp_path, monkeypatch):
+    from tools.file_tools import read_file_tool
+    from tools.kosmo_cloud_tool import cloud_read_attachment
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    short, long = tmp_path / "short.txt", tmp_path / "long.txt"
+    short.write_text("Frühstück ab 7 Uhr\nHunde sind erlaubt\n")
+    long.write_text("".join(f"Zeile {n}: Die Gäste können hier über ihre Wünsche sprechen.\n" for n in range(1_500)))
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(tmp_path))
+    def read(path, offset=1):
+        return cloud_read_attachment({"path": str(path), "offset": offset}, task_id="same-session")
+    try:
+        assert [json.loads(read(short))["content"] for _ in range(3)] == ["1|Frühstück ab 7 Uhr\n2|Hunde sind erlaubt"] * 3
+        second = json.loads(read(long))["next_offset"]
+        pages = [read(long, second) for _ in range(3)]
+        assert json.loads(pages[0])["content"].startswith(f"{second}|Zeile {second - 1}:") and pages == [pages[0]] * 3
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
+    # Staff's read_file keeps its short answer for an unchanged file.
+    staff = [json.loads(read_file_tool(str(short), task_id="same-session")) for _ in range(2)]
+    assert "Hunde" in staff[0]["content"] and staff[1]["status"] == "unchanged" and "content" not in staff[1]
+
+
 def test_attachment_reader_pages_only_pdfs(tmp_path, monkeypatch):
     from tools.kosmo_cloud_tool import cloud_read_attachment
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))

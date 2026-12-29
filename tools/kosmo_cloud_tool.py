@@ -193,7 +193,11 @@ def cloud_read_attachment(args, **kwargs):
                 return json.dumps({"error": "page is for PDFs only. Read this file without page; offset goes on in it."})
             return _pdf_pages(resolved, page, _PAGES_NOT_SHOWN)
         from tools.file_tools import read_file_tool
-        result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
+        from tools.file_tools_read_tracking import programmatic_file_read
+        # A repeated read answers with the text again, not with read_file's "unchanged" stub or its block: a customer
+        # comes back to a file, and an answer the turn budget replaced must stay readable.
+        with programmatic_file_read():
+            result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
         if "error" in result:
             # The extractor's reason names its exception type; the file name and content stay out of the log.
             reason = re.search(r"\b(\w+Error): ", result["error"])
