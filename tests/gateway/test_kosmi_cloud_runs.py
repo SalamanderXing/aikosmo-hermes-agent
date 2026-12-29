@@ -236,6 +236,13 @@ async def probe(peer):
         async with client.delete(f"{base}/api/sessions/kosmi_flow", headers=auth) as response:
             assert response.status == 200, await response.text()
 
+        # A customer's message whose first model answer is empty is asked again, never answered with "[SILENT]".
+        empty = await finish(await start("/v1/runs/cloud/customer", {
+            "session_id": "customer-empty", "input": "EMPTY_ONCE", "cloud_access_token": "alice-token",
+            "cloud_restricted_hotel_slugs": ["my-hotel"]}))
+        assert (empty["status"], empty["output"]) == ("completed", "LOCAL_ACK"), empty
+        assert "[SILENT]" not in json.dumps(_messages(authority, "customer-empty"))
+
         # `@` references: a staff turn expands a workspace file; a customer turn never reads the workspace.
         Path("staff-private.txt").write_text("STAFF_PRIVATE_REF_SENTINEL")
         for lane, path, extra in (("customer", "/v1/runs/cloud/customer", {"cloud_restricted_hotel_slugs": ["my-hotel"]}),
@@ -415,13 +422,19 @@ def main():
                 return tool_call("terminal", {"command": 'if [ -n "${KOSMO_CLI_AUTH_ACCESS_TOKEN+x}" ]; then printf "%s" '
                                               '"$KOSMO_CLI_AUTH_ACCESS_TOKEN" | sha256sum | cut -c1-16; else printf absent; fi'},
                                  f"call_{len(self.server.requests)}")
+            if "EMPTY_ONCE" in user:
+                key = user[user.index("EMPTY_ONCE"):].split("\n")[0]
+                with self.server.lock:
+                    first = key not in self.server.emptied
+                    self.server.emptied.add(key)
+                return text("" if first else "LOCAL_ACK")
             if "READ_UPLOAD" in user:
                 path = re.search(r"@file:([^\s\"\\]+)", user).group(1)
                 return tool_call("cloud_read_attachment", {"path": path}, f"call_{len(self.server.requests)}")
             return text("LOCAL_ACK")
 
     peer = ThreadingHTTPServer(("127.0.0.1", 0), ToolPeer)
-    peer.requests, peer.metadata_requests = [], []
+    peer.requests, peer.metadata_requests, peer.emptied = [], [], set()
     peer.blocked, peer.release = threading.Event(), threading.Event()
     peer.lock, peer.hold, peer.arrived, peer.deadline = threading.Lock(), 0, 0, time.monotonic() + 120
     threading.Thread(target=peer.serve_forever, daemon=True).start()

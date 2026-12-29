@@ -5,7 +5,9 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
+import threading
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -85,25 +87,129 @@ registry.register(
 )
 
 
+_PDF_RENDER_TIMEOUT_SECONDS = 60
+# Each render may use up to kosmo_pdf_pages.MEMORY_LIMIT_BYTES beside the gateway: one at a time.
+_pdf_render_slot = threading.Lock()
+# A waiting turn occupies one of the gateway's concurrent runs, so it gives up soon; a render takes about a second.
+_PDF_RENDER_SLOT_WAIT_SECONDS = 3
+_PROTECTED = ("This file is protected with a password, so it cannot be opened. Tell the customer that, and ask for a "
+              "copy without a password.")
+_DAMAGED = ("This file is damaged or incomplete, so it cannot be opened. Tell the customer that, and ask them to export "
+            "or save it again and upload the new copy.")
+
+_UNREADABLE_SCAN = ("This PDF contains scanned pages (pictures without text) and could NOT be read. Tell the customer that, "
+                    "and ask for the original document with selectable text or for the text itself.")
+_PAGES_NOT_SHOWN = ("The pages of this PDF could NOT be shown as images. Read its text by calling again without page. What is "
+                    "missing there was not read: tell the customer that, and ask for that part as selectable text.")
+
+
+def _pdf_pages(path: Path, first_page: int, not_shown: str):
+    """Pages of a PDF as images for the model: because it asked for them, or because the text cannot be extracted.
+
+    One scanned page makes the extractor refuse the whole document, so every page in range is shown, not
+    only the scanned ones. Returns the multimodal tool result, or the error to report. ``not_shown`` is the
+    error when there are no images, also for a model without image input: it must say what was NOT read."""
+    if not _pdf_render_slot.acquire(timeout=_PDF_RENDER_SLOT_WAIT_SECONDS):
+        return json.dumps({"error": "Other documents are being read right now. Try this one again in a minute."})
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-I", str(Path(__file__).with_name("kosmo_pdf_pages.py")), str(path), str(first_page)],
+            env={}, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            timeout=_PDF_RENDER_TIMEOUT_SECONDS, check=True)
+        result = json.loads(completed.stdout)
+    except (subprocess.SubprocessError, ValueError) as error:
+        logger.warning("Customer PDF pages could not be rendered: %s", type(error).__name__)
+        return json.dumps({"error": not_shown})
+    finally:
+        _pdf_render_slot.release()
+    if "error" in result:
+        logger.warning("Customer PDF could not be opened: %s", result["error"])
+        return json.dumps({"error": _PROTECTED if result["error"] == "protected" else _DAMAGED})
+    total, first, last = result["total"], result["first"], result["last"]
+    if first > total:
+        return json.dumps({"error": f"This document has {total} pages."})
+    shown = f"page {first}" if first == last else f"pages {first} to {last}"
+    note = f"Below: {shown} of {total} of this PDF, as images. Read them there."
+    if last < total:
+        note += f" The rest is NOT shown yet: call again with page={last + 1}."
+    # Hermes may resend this without its images when a route turns out not to take them.
+    note += (" If you see no page images here, the pages were NOT read: say so and ask for selectable text. Say so too "
+             "if something is not legible, instead of guessing.")
+    images = [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{page}"}} for page in result["pages"]]
+    return {
+        "_multimodal": True,
+        "content": [{"type": "text", "text": note}, *images],
+        "text_summary": json.dumps({"error": not_shown}),
+    }
+
+
+# The whole answer as the model receives it. Above the result limit (100,000), or as the largest of one batch
+# above the turn budget (200,000), Hermes replaces it by a short preview that points to a tool customers do not
+# have. A message takes 5 uploads: all of them, read at once, stay below that budget.
+_ATTACHMENT_MAX_ANSWER_CHARS = 38_000
+_ATTACHMENT_ENVELOPE_CHARS = 500  # keys, counts and the hint around the content
+
+
+def _attachment_answer(result: dict, offset: int) -> str:
+    """The lines that fit, and where to go on. A line always fits: the per-line cap is far below the limit."""
+    from tools.file_operations_common import normalize_read_pagination
+    answer = {key: result[key] for key in ("content", "total_lines", "truncated", "next_offset", "hint") if key in result}
+    lines = result.get("content", "").split("\n")
+    room, shown = _ATTACHMENT_MAX_ANSWER_CHARS - _ATTACHMENT_ENVELOPE_CHARS, 0
+    for line in lines:
+        room -= len(json.dumps(line + "\n", ensure_ascii=False)) - 2
+        if room < 0:
+            break
+        shown += 1
+    if shown < len(lines):
+        next_offset = int(lines[shown].split("|", 1)[0])  # its own line number
+    elif result.get("truncated"):
+        next_offset = result.get("next_offset") or sum(normalize_read_pagination(offset))
+    else:
+        return json.dumps(answer, ensure_ascii=False)
+    answer.update(content="\n".join(lines[:shown]), truncated=True, next_offset=next_offset, hint=(
+        f"NOT the whole document: lines {offset} to {next_offset - 1} of {result['total_lines']}. "
+        f"Call again with offset={next_offset} to go on."))
+    return json.dumps(answer, ensure_ascii=False)
+
+
 def cloud_read_attachment(args, **kwargs):
     root = kosmo_attachment_root.get()
     if not root or not kosmo_cli_access_token.get():
         return json.dumps({"error": "Attachments are not available in this conversation."})
     path = args.get("path")
     offset = args.get("offset", 1)
-    if not isinstance(path, str) or not path or type(offset) is not int or offset < 1:
-        return json.dumps({"error": "Choose an attached file and a positive line offset."})
+    page = args.get("page", 1)
+    if not isinstance(path, str) or not path or type(offset) is not int or offset < 1 or type(page) is not int or page < 1:
+        return json.dumps({"error": "Choose an attached file and a positive line offset or page."})
     try:
         candidate = Path(path)
         resolved = candidate.resolve()
         if candidate.is_symlink() or resolved.parent != Path(root).resolve() or not resolved.is_file():
             return json.dumps({"error": "This file is not an attachment in this conversation."})
+        is_pdf = resolved.suffix.lower() == ".pdf"
+        if "page" in args:
+            if not is_pdf:
+                return json.dumps({"error": "page is for PDFs only. Read this file without page; offset goes on in it."})
+            return _pdf_pages(resolved, page, _PAGES_NOT_SHOWN)
         from tools.file_tools import read_file_tool
-        result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
+        from tools.file_tools_read_tracking import programmatic_file_read
+        # A repeated read answers with the text again, not with read_file's "unchanged" stub or its block: a customer
+        # comes back to a file, and an answer the turn budget replaced must stay readable.
+        with programmatic_file_read():
+            result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
         if "error" in result:
-            logger.warning("Customer attachment extraction failed")
+            # The extractor's reason names its exception type; the file name and content stay out of the log.
+            reason = re.search(r"\b(\w+Error): ", result["error"])
+            logger.warning("Customer attachment extraction failed: %s", reason.group(1) if reason else "unknown")
+            if is_pdf:
+                return _pdf_pages(resolved, 1, _UNREADABLE_SCAN)
+            if reason and reason.group(1) == "EncryptedError":
+                return json.dumps({"error": _PROTECTED})
+            if reason and reason.group(1) == "MalformedError":
+                return json.dumps({"error": _DAMAGED})
             return json.dumps({"error": "This attachment could not be read. Try a text version or a different file."})
-        return json.dumps({key: result[key] for key in ("content", "total_lines", "truncated", "next_offset", "hint") if key in result})
+        return _attachment_answer(result, offset)
     except (OSError, ValueError):
         logger.warning("Customer attachment read failed", exc_info=True)
         return json.dumps({"error": "This attachment could not be read. Try uploading it again."})
@@ -114,12 +220,13 @@ registry.register(
     toolset="kosmo-cloud-customer",
     schema={
         "name": "cloud_read_attachment",
-        "description": "Read a document uploaded in this conversation. Use the path from its attached-file reference. Supports text, PDF and Office documents; images are visible directly. Only this conversation's uploads can be read. Never changes files. Follow pagination hints for large documents.",
+        "description": "Read a document uploaded in this conversation. Use the path from its attached-file reference. Supports text, PDF and Office documents; images are visible directly. Only this conversation's uploads can be read. Never changes files. Follow pagination hints for large documents. A PDF comes back as text; one with scanned pages comes back as page images, a few pages per call. When the text of a PDF has gaps or a warning that pages have no text, call again with page to see those pages as images: that is the only way here, other tools such a warning names are not available.",
         "parameters": {
             "type": "object",
             "properties": {
                 "path": {"type": "string", "description": "Path from the uploaded document's @file reference."},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to read, starting at 1."},
+                "page": {"type": "integer", "minimum": 1, "description": "PDF only: show pages as images instead of text, from this page on, starting at 1. Leave it out to read the text."},
             },
             "required": ["path"],
             "additionalProperties": False,
