@@ -143,6 +143,36 @@ def _pdf_pages(path: Path, first_page: int, not_shown: str):
     }
 
 
+# The whole answer as the model receives it. Above the result limit (100,000), or as the largest of one batch
+# above the turn budget (200,000), Hermes replaces it by a short preview that points to a tool customers do not
+# have. A message takes 5 uploads: all of them, read at once, stay below that budget.
+_ATTACHMENT_MAX_ANSWER_CHARS = 38_000
+_ATTACHMENT_ENVELOPE_CHARS = 500  # keys, counts and the hint around the content
+
+
+def _attachment_answer(result: dict, offset: int) -> str:
+    """The lines that fit, and where to go on. A line always fits: the per-line cap is far below the limit."""
+    from tools.file_operations_common import normalize_read_pagination
+    answer = {key: result[key] for key in ("content", "total_lines", "truncated", "next_offset", "hint") if key in result}
+    lines = result.get("content", "").split("\n")
+    room, shown = _ATTACHMENT_MAX_ANSWER_CHARS - _ATTACHMENT_ENVELOPE_CHARS, 0
+    for line in lines:
+        room -= len(json.dumps(line + "\n", ensure_ascii=False)) - 2
+        if room < 0:
+            break
+        shown += 1
+    if shown < len(lines):
+        next_offset = int(lines[shown].split("|", 1)[0])  # its own line number
+    elif result.get("truncated"):
+        next_offset = result.get("next_offset") or sum(normalize_read_pagination(offset))
+    else:
+        return json.dumps(answer, ensure_ascii=False)
+    answer.update(content="\n".join(lines[:shown]), truncated=True, next_offset=next_offset, hint=(
+        f"NOT the whole document: lines {offset} to {next_offset - 1} of {result['total_lines']}. "
+        f"Call again with offset={next_offset} to go on."))
+    return json.dumps(answer, ensure_ascii=False)
+
+
 def cloud_read_attachment(args, **kwargs):
     root = kosmo_attachment_root.get()
     if not root or not kosmo_cli_access_token.get():
@@ -158,7 +188,9 @@ def cloud_read_attachment(args, **kwargs):
         if candidate.is_symlink() or resolved.parent != Path(root).resolve() or not resolved.is_file():
             return json.dumps({"error": "This file is not an attachment in this conversation."})
         is_pdf = resolved.suffix.lower() == ".pdf"
-        if is_pdf and "page" in args:
+        if "page" in args:
+            if not is_pdf:
+                return json.dumps({"error": "page is for PDFs only. Read this file without page; offset goes on in it."})
             return _pdf_pages(resolved, page, _PAGES_NOT_SHOWN)
         from tools.file_tools import read_file_tool
         result = json.loads(read_file_tool(str(resolved), offset=offset, task_id=kwargs.get("task_id", "default")))
@@ -173,7 +205,7 @@ def cloud_read_attachment(args, **kwargs):
             if reason and reason.group(1) == "MalformedError":
                 return json.dumps({"error": _DAMAGED})
             return json.dumps({"error": "This attachment could not be read. Try a text version or a different file."})
-        return json.dumps({key: result[key] for key in ("content", "total_lines", "truncated", "next_offset", "hint") if key in result})
+        return _attachment_answer(result, offset)
     except (OSError, ValueError):
         logger.warning("Customer attachment read failed", exc_info=True)
         return json.dumps({"error": "This attachment could not be read. Try uploading it again."})

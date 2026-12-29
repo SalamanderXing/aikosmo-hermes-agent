@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 
 from gateway.session_context import kosmo_attachment_root, kosmo_cli_access_token
 
@@ -253,6 +254,79 @@ def test_attachment_reader_reaches_the_end_of_a_long_paragraph(tmp_path, monkeyp
     scope = kosmo_attachment_root.set(str(tmp_path))
     try:
         assert "LAST SENTENCE" in json.loads(cloud_read_attachment({"path": str(document)}))["content"]
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
+
+
+def _docx(path, paragraphs):
+    from xml.sax.saxutils import escape
+    from tests.tools.test_read_extract import _write_docx
+    _write_docx(path, '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + "".join(
+        f'<w:p><w:r><w:t>{escape(text)}</w:t></w:r></w:p>' for text in paragraphs) + '</w:body></w:document>')
+
+
+def _as_the_model_gets_it(answers):
+    """Tool answers of one model reply, through both of Hermes' size limits, for a 200k model."""
+    from tools.budget_config import budget_for_context_window
+    from tools.tool_result_storage import enforce_turn_budget, maybe_persist_tool_result
+    budget = budget_for_context_window(200_000)
+    messages = [{"role": "tool", "tool_call_id": f"c{i}", "content": maybe_persist_tool_result(
+        answer, "cloud_read_attachment", f"c{i}", config=budget)} for i, answer in enumerate(answers)]
+    return [json.loads(message["content"]) for message in enforce_turn_budget(messages, config=budget)]
+
+
+@pytest.mark.parametrize("name, paragraphs, calls", [
+    ("long paragraphs", [f"Absatz {n}: " + f"Das Frühstück ist täglich geöffnet {n}. " * 400 for n in range(6)], range(2, 5)),
+    ("short lines", [f"Zeile {n:05d}: Die Gäste können hier über ihre Wünsche sprechen, bitte!" for n in range(4_500)], range(6, 12)),
+    ("line limit", [str(n) for n in range(4_500)], range(3, 6)),  # read_file stops at 2,000 lines before the size does
+    ("umlauts", ["äöüßéèàçñ" * 1_500 for _ in range(6)], range(2, 5)),
+    ("quotes", ['"\\' * 5_000 for _ in range(6)], range(3, 8)),  # each character counts twice in JSON
+    ("short", ["Frühstück ab 7 Uhr", "Hunde sind erlaubt"], range(1, 2)),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_the_model_receives_a_long_document_completely(tmp_path, monkeypatch, name, paragraphs, calls):
+    from tools.kosmo_cloud_tool import cloud_read_attachment
+    from tools.read_extract import extract_document_bytes
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    path = tmp_path / "document.docx"
+    _docx(path, paragraphs)
+    source = extract_document_bytes(path.read_bytes(), str(path))
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(tmp_path))
+    try:
+        numbers, text, offset, pages = [], [], 1, 0
+        while offset:
+            raw = cloud_read_attachment({"path": str(path), "offset": offset})
+            (page,) = _as_the_model_gets_it([raw])
+            assert len(raw) <= 38_000 and "\\u00" not in raw
+            for line in page["content"].split("\n"):
+                number, _, rest = line.partition("|")
+                numbers.append(int(number))
+                text.append(rest)
+            assert ("next_offset" in page) == page["truncated"] == ("hint" in page)
+            offset, pages = page.get("next_offset"), pages + 1
+            assert offset is None or f"offset={offset} " in page["hint"]
+        assert numbers == list(range(1, page["total_lines"] + 1)), "every line exactly once, in order"
+        # Wrapping only adds line breaks.
+        assert "".join(text) == source.replace("\n", "") and all(p.strip() in "".join(text) for p in paragraphs)
+        assert pages in calls
+        # All five uploads a message can carry, read in one reply.
+        together = _as_the_model_gets_it([cloud_read_attachment({"path": str(path)}) for _ in range(5)])
+        assert [answer["content"] for answer in together] == [together[0]["content"]] * 5
+    finally:
+        kosmo_attachment_root.reset(scope)
+        kosmo_cli_access_token.reset(token)
+
+
+def test_attachment_reader_pages_only_pdfs(tmp_path, monkeypatch):
+    from tools.kosmo_cloud_tool import cloud_read_attachment
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    _docx(tmp_path / "rules.docx", ["House rules"])
+    token = kosmo_cli_access_token.set("alice-token")
+    scope = kosmo_attachment_root.set(str(tmp_path))
+    try:
+        error = json.loads(cloud_read_attachment({"path": str(tmp_path / "rules.docx"), "page": 2}))["error"]
+        assert "PDFs only" in error and "offset" in error
     finally:
         kosmo_attachment_root.reset(scope)
         kosmo_cli_access_token.reset(token)
